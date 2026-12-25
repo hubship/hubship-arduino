@@ -64,7 +64,7 @@ uint32_t chance() {
 }
 float asFloat(uint32_t bits) { float f; memcpy(&f, &bits, 4); return f; }
 uint32_t asBits(float f) { uint32_t bits; memcpy(&bits, &f, 4); return bits; }
-const uint32_t MAGIC = 0x48554234; // changes with the layout of HubShipStore
+const uint32_t MAGIC = 0x48554235; // changes with the layout of HubShipStore
 const uint8_t PARTS = 8;            // of a file, for one question
 } // namespace
 
@@ -270,7 +270,7 @@ bool HubShipSide::stateJson(const char *key, const char *json) {
     _state[_states].value[0] = 0;
     _state[_states++].told = false;
   }
-  if (strcmp(_state[i].value, json)) { strcpy(_state[i].value, json); _state[i].told = _state[i].sent = false; }
+  if (strcmp(_state[i].value, json)) { strcpy(_state[i].value, json); _state[i].told = _state[i].sent = false; _touched = true; }
   return true;
 }
 bool HubShipSide::state(const char *key, const char *text) {
@@ -478,7 +478,17 @@ bool HubShipSide::take(char *json) {
   double time = HubShipJson::number(json, "time", 0), every = HubShipJson::number(json, "every", 0);
   if (time > 0) _hub = (int64_t)time - (int64_t)(tenths() / 10);
   if (every >= 1) _s->every = (uint32_t)every;
-  told(json, "desired", _onDesired);
+  // A device that has just made itself what was asked for says so at once: whoever asked is waiting to see it. Only
+  // when something else is asked for than before: the same thing heard again (every visit brings it) hurries nothing.
+  const char *want = HubShipJson::find(json, "desired");
+  if (want && *want == '{') {
+    uint32_t h = 2166136261u;
+    for (const char *p = want, *end = HubShipJson::skip(want); p < end; p++) h = (h ^ (uint8_t)*p) * 16777619u;
+    _touched = false;
+    told(json, "desired", _onDesired);
+    if (h != _s->wanted && _touched) more = true;
+    _s->wanted = h;
+  }
   told(json, "show", _onShow);
   const char *list = HubShipJson::find(json, "commands");
   for (int i = 0; const char *c = HubShipJson::item(list, i); i++) {
@@ -730,6 +740,7 @@ void HubShipDevice::connect() {
   }
   _open = true;
   _back = 1;
+  _since = millis();
   _problem = "";
   again(); // the hub may have forgotten: say all of the State once more
   beat();
@@ -755,6 +766,14 @@ void HubShipDevice::drop(uint16_t code) {
   _open = false;
   _awaiting = false;
   _code = code;
+  // 4000: the hub keeps one line for a key, the newest, and another came. If that is a second device with the same key,
+  // to come back at once would cut that one off in turn, and so on for ever: stay away a minute, and twice as long
+  // each time. A line that held for an hour before it was taken begins anew.
+  if (code == 4000) {
+    _taken = millis() - _since > 3600000UL || !_taken ? 60 : _taken * 2 > 3600 ? 3600 : _taken * 2;
+    _back = _taken;
+    _problem = "another device has the same key";
+  }
   uint32_t ms = _back * 500UL + (uint32_t)random((long)(_back * 1000UL));
   _back = _back * 2 > 300 ? 300 : _back * 2;
   _nextTry = millis() + ms;

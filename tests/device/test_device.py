@@ -3,9 +3,12 @@
 uv run pytest device                                         on this machine (host-arduino-core)
 uv run --env-file .env pytest device --profile esp32         a real board (see .env.example)
 """
+import base64
 import os
+import socket
 import time
 import zlib
+from urllib.parse import urlparse
 
 import pexpect
 import pytest
@@ -44,6 +47,8 @@ def values(stage, made, name="temp"):
 def test_device(dut, stage):
     dut.expect_exact("ADDRESS?", timeout=90)
     connected(dut, stage)
+    told_at_once(dut, stage)
+    same_key_twice(dut, stage)
     now_and_then(dut, stage)
     over_a_sleep(dut, stage)
     joining(dut, stage)
@@ -91,6 +96,38 @@ def connected(dut, stage):
     stage.call(f"{NS}devices/{made['id']}/key", {})
     dut.expect_exact("LINE 0 code=4001", timeout=10)
     dut.expect_exact("PROBLEM refused: is the key right?", timeout=15)
+
+
+def told_at_once(dut, stage):
+    """It makes itself what was asked for, and says so without waiting for its pace (a minute, here)."""
+    made = stage.call(NS + "devices", {"name": "follows"})
+    begin(dut, f"{stage.ws}/{made['key']}")
+    dut.expect_exact("LINE 1", timeout=30)
+    time.sleep(2)  # what it says at first has gone
+    assert stage.call(NS + "devices/" + made["id"])["every"] == 60
+    stage.call(NS + "desired", {"to": made["id"], "set": {"led": True}})
+    dut.expect_exact('DESIRED {"led":true}', timeout=10)
+    until(lambda: stage.call(NS + "devices/" + made["id"])["state"].get("led") is True, 5)
+
+
+def same_key_twice(dut, stage):
+    """Another line comes with the same key: the board is cut off, says why, and stays away, so that it does not cut
+    the other one off in turn."""
+    made, _ = prepared(stage, "twin")
+    begin(dut, f"{stage.ws}/{made['key']}")
+    dut.expect_exact("LINE 1", timeout=30)
+    at = urlparse(f"{stage.ws}/{made['key']}")
+    other = socket.create_connection((at.hostname, at.port), timeout=10)  # only as much of a WebSocket as it takes to be let in
+    try:
+        other.sendall((f"GET {at.path} HTTP/1.1\r\nHost: {at.netloc}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                       f"Sec-WebSocket-Key: {base64.b64encode(os.urandom(16)).decode()}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+        assert other.recv(1024).startswith(b"HTTP/1.1 101")
+        dut.expect_exact("LINE 0 code=4000", timeout=15)
+        dut.expect_exact("PROBLEM another device has the same key", timeout=5)
+        with pytest.raises(pexpect.TIMEOUT):  # it used to be back within a second or two
+            dut.expect_exact("LINE 1", timeout=8)
+    finally:
+        other.close()
 
 
 def now_and_then(dut, stage):

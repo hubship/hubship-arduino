@@ -54,6 +54,7 @@ struct HubShipStore {
   uint32_t lost;                // given up because there was no room
   uint16_t count, head;         // how many are held, and where the oldest ones are
   uint32_t every;               // the pace
+  uint32_t wanted;              // a mark of the desired State last heard: the same again hurries nothing
   uint32_t seen[HUBSHIP_SEEN];      // the Commands already carried out
   uint32_t nextEvent;
   uint8_t seenAt, events;
@@ -131,6 +132,7 @@ protected:
   struct { char key[16]; char value[48]; bool told, sent; } _state[HUBSHIP_STATE];
   struct { const char *name; HubShipCommand fn; } _handlers[HUBSHIP_COMMANDS];
   uint8_t _states = 0, _known = 0, _sentEvents = 0;
+  bool _touched = false; // a part of the State changed since this was last cleared
   bool _left = false, _more = false; // _left: not all of it fitted. _more: there is something to say at once
   size_t _sentDone = 0;
   char _done[320];
@@ -193,6 +195,7 @@ private:
   char _rx[HUBSHIP_BUFFER], _tx[HUBSHIP_BUFFER + 16];
   size_t _have = 0;
   uint32_t _away = 60, _back = 1, _sentAt = 0, _beatAt = 0, _nextTry = 0;
+  uint32_t _taken = 0, _since = 0; // how long to stay away after another line came with this key; since when this line holds
   uint16_t _code = 0;
   const char *_problem = "";
   struct { const char *key; HubShipFile fn; char id[34]; uint32_t at; bool open; } _file[HUBSHIP_FILES];
