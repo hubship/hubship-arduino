@@ -36,6 +36,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// What the device says it is (User-Agent). On an address of Cloudflare's own (workers.dev) a client that says nothing
+// may be turned away before the hub is asked (Cloudflare's error 1010).
+#define HUBSHIP_NAME "HubShip-arduino/0.0.0"
 #ifndef HUBSHIP_BUFFER
 #define HUBSHIP_BUFFER 2048 // the largest message in either direction, in bytes
 #endif

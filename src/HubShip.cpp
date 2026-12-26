@@ -706,6 +706,13 @@ void HubShipDevice::readFrame() {
   _skipping = false;
 }
 
+// Cloudflare itself may answer before the hub is asked, and not in the hub's words. 429 with no time to wait in it: the
+// free requests of the day are used up (its error 1027; they come back at 00:00 UTC). 403: it did not let the client
+// in (1010). Neither gets better in a minute.
+static const char *before(int status) {
+  return status == 429 ? "the free requests of the day are used up (Cloudflare 1027)" : status == 403 ? "Cloudflare did not let this client in (1010)" : nullptr;
+}
+
 void HubShipDevice::connect() {
   static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   char key[25], line[160];
@@ -723,7 +730,7 @@ void HubShipDevice::connect() {
   _parts = 0;
   if (!_net.connect(_host, _port)) { _problem = "no connection (network, name, or certificate)"; return drop(0); }
   int n = snprintf(_tx, sizeof _tx,
-                   "GET %s HTTP/1.1\r\nHost: %s:%u\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                   "GET %s HTTP/1.1\r\nHost: %s:%u\r\nUser-Agent: " HUBSHIP_NAME "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                    "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n",
                    _path, _host, (unsigned)_port, key);
   if (_net.write((const uint8_t *)_tx, n) != (size_t)n || !readLine(line, sizeof line, 10000)) { _problem = "no answer"; return drop(0); }
@@ -736,6 +743,10 @@ void HubShipDevice::connect() {
     _problem = status == 404 ? "refused: is the key right?" : status == 503 ? "today's allowance is used up" : "refused";
     drop((uint16_t)status);
     if (later) _nextTry = millis() + later * 1000UL; // the hub said how long to stay away
+    else if (const char *why = before(status)) { // it was Cloudflare that answered, not the hub: an hour, not a minute
+      _problem = why;
+      _nextTry = millis() + 3600000UL;
+    }
     return;
   }
   _open = true;
@@ -803,7 +814,7 @@ int HubShipDevice::post(size_t len) { // the body is already at _tx + 16
   _rx[0] = 0;
   if (!_net.connect(_host, _port)) { _problem = "no connection (network, name, or certificate)"; return 0; }
   int n = snprintf(_rx, sizeof _rx,
-                   "POST %s HTTP/1.1\r\nHost: %s:%u\r\nContent-Type: application/json\r\nContent-Length: %u\r\nConnection: close\r\n\r\n",
+                   "POST %s HTTP/1.1\r\nHost: %s:%u\r\nUser-Agent: " HUBSHIP_NAME "\r\nContent-Type: application/json\r\nContent-Length: %u\r\nConnection: close\r\n\r\n",
                    _path, _host, (unsigned)_port, (unsigned)len);
   bool sent = _net.write((const uint8_t *)_rx, n) == (size_t)n && _net.write((const uint8_t *)_tx + 16, len) == len;
   _rx[0] = 0;
@@ -842,7 +853,7 @@ bool HubShipDevice::fetch(uint8_t i) {
   auto &f = _file[i];
   for (uint8_t tries = 0; f.open && tries < 3; tries++) {
     if (!_net.connect(_host, _port)) { _problem = "no connection (network, name, or certificate)"; return false; }
-    int n = snprintf(_rx, sizeof _rx, "GET %s/%s HTTP/1.1\r\nHost: %s:%u\r\nRange: bytes=%lu-\r\nConnection: close\r\n\r\n",
+    int n = snprintf(_rx, sizeof _rx, "GET %s/%s HTTP/1.1\r\nHost: %s:%u\r\nUser-Agent: " HUBSHIP_NAME "\r\nRange: bytes=%lu-\r\nConnection: close\r\n\r\n",
                      _path, f.id, _host, (unsigned)_port, (unsigned long)f.at);
     long left;
     bool chunked;
@@ -883,7 +894,13 @@ bool HubShipDevice::visit() {
       double told = HubShipJson::number(_rx, "retry", 3600);
       _away = told > _s->every ? (uint32_t)told : _s->every;
       _problem = "today's allowance is used up";
-    } else if (status) _problem = status == 404 ? "refused: is the key right?" : "refused";
+    } else if (status) {
+      double told = HubShipJson::number(_rx, "retry", 0); // the hub's own refusals say how long to stay away
+      const char *why = told > 0 ? nullptr : before(status);
+      if (told > _away) _away = (uint32_t)told;
+      if (why && _away < 3600) _away = 3600; // it was Cloudflare that answered, not the hub: an hour, not a minute
+      _problem = why ? why : status == 404 ? "refused: is the key right?" : "refused";
+    }
     return round > 0;
   }
   return true;
