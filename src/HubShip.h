@@ -68,6 +68,13 @@ template <uint16_t ROOM, uint8_t SERIES> struct HubShipKeep {
   char names[SERIES][16];
   uint32_t rows[ROOM][1 + SERIES]; // when, and the values (as float; NaN: not measured that time)
 };
+// The same for numbers of more than seven digits (a meter that has counted for years: 12345678.9): twelve digits are
+// kept, and each value takes twice the memory.
+template <uint16_t ROOM, uint8_t SERIES> struct HubShipKeepLong {
+  HubShipStore store;
+  char names[SERIES][16];
+  uint32_t rows[ROOM][1 + 2 * SERIES]; // when, and the values (as double)
+};
 
 // Reading what the hub sent, without a JSON library. Each works on one JSON object and one of its keys.
 namespace HubShipJson {
@@ -109,6 +116,7 @@ public:
   HubShipSide &operator=(const HubShipSide &) = delete;
 
   template <uint16_t ROOM, uint8_t SERIES> void remember(HubShipKeep<ROOM, SERIES> &keep) { hold(&keep.store, keep.names, &keep.rows[0][0], ROOM, SERIES); }
+  template <uint16_t ROOM, uint8_t SERIES> void remember(HubShipKeepLong<ROOM, SERIES> &keep) { hold(&keep.store, keep.names, &keep.rows[0][0], ROOM, SERIES, true); }
 
   void onMeasure(HubShipMeasure fn) { _onMeasure = fn; }
   void onDesired(HubShipTold fn) { _onDesired = fn; }
@@ -150,9 +158,12 @@ protected:
   uint32_t *_rows = nullptr;
   uint16_t _room = 0;
   uint8_t _series = 0;
+  bool _long = false; // values as double
 
-  void hold(HubShipStore *store, char (*names)[16], uint32_t *rows, uint16_t room, uint8_t series);
-  uint32_t *rowAt(uint32_t number) { return _rows + (size_t)((_s->head + (number - _s->first)) % _room) * (1 + _series); }
+  void hold(HubShipStore *store, char (*names)[16], uint32_t *rows, uint16_t room, uint8_t series, bool wide = false);
+  uint32_t *rowAt(uint32_t number) { return _rows + (size_t)((_s->head + (number - _s->first)) % _room) * (1 + (_long ? 2 : 1) * _series); }
+  double valueAt(const uint32_t *row, uint8_t k) const;
+  void setAt(uint32_t *row, uint8_t k, double value);
   void again();
   void tell(char *out, size_t room, size_t &at, uint32_t msg, bool stays, bool half);
   bool take(char *json);

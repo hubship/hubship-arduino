@@ -1,6 +1,7 @@
 // The library under test, on a real board or on this machine. The test says what to do, one line at a time:
 //   begin <address>          start the device (wss:// or ws:// stays connected; https:// or http:// visits);
 //                            said again, it starts over with the new address
+//   long <address>           the same, with a store that keeps twelve digits of a value
 //   join <address> <chip>    ask for a key of its own, and start with it
 //   measured <name> <value>  a value
 //   fill <n>                 n times of measuring, half a second apart
@@ -21,6 +22,8 @@ static NetworkClientSecure tls;
 #endif
 
 RTC_DATA_ATTR static HubShipKeep<40, 2> kept;
+static HubShipKeepLong<20, 2> keptLong;
+static bool wide;
 RTC_DATA_ATTR static char address[260];
 static WiFiClient plain;
 static HubShipDevice *device;
@@ -66,7 +69,7 @@ static bool make(const char *to) {
 static void start(const char *to) {
   make(to);
   cut = false;
-  device->remember(kept);
+  if (wide) device->remember(keptLong); else device->remember(kept);
   device->onDesired([](const char *json) {
     Serial.printf("DESIRED %s\n", json);
     if (HubShipJson::find(json, "led")) device->state("led", HubShipJson::boolean(json, "led"));
@@ -112,7 +115,8 @@ static void obeySide(HubShipSide &side, char *text) {
 static void obey(char *text) {
   char *rest = strchr(text, ' '), *second = nullptr;
   if (rest) { *rest++ = 0; if ((second = strchr(rest, ' '))) *second++ = 0; }
-  if (!strcmp(text, "begin") && rest) {
+  if ((!strcmp(text, "begin") || !strcmp(text, "long")) && rest) {
+    wide = text[0] == 'l';
     memset((void *)&kept, 0, sizeof kept); // as new
     snprintf(address, sizeof address, "%s", rest);
     start(address);
@@ -132,7 +136,7 @@ static void obey(char *text) {
   else if (!strcmp(text, "fill") && rest) {
     int n = atoi(rest);
     for (int i = 0; i < n; i++) { device->measured("temp", 100 + i); device->measured("hum", i); if (i + 1 < n) delay(120); }
-    Serial.printf("FILLED %u lost=%lu\n", device->waiting(), (unsigned long)kept.store.lost);
+    Serial.printf("FILLED %u lost=%lu\n", device->waiting(), (unsigned long)(wide ? keptLong.store.lost : kept.store.lost));
   } else if (!strcmp(text, "event") && rest) {
     Serial.printf("EVENT %d\n", (int)device->event(rest));
     device->flush();

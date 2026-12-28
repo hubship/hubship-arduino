@@ -54,6 +54,7 @@ def test_device(dut, stage):
     joining(dut, stage)
     files(dut, stage)
     relay(dut, stage)
+    long_numbers(dut, stage)
 
 
 def connected(dut, stage):
@@ -96,6 +97,30 @@ def connected(dut, stage):
     stage.call(f"{NS}devices/{made['id']}/key", {})
     dut.expect_exact("LINE 0 code=4001", timeout=10)
     dut.expect_exact("PROBLEM refused: is the key right?", timeout=15)
+
+
+# A meter that has counted for years: with the store for long numbers its last digits arrive; with the usual one they are rounded.
+def long_numbers(dut, stage):
+    meter = [12345678.9, 12345679.1, 0.1, -98765432.1]
+    for how, kept in (("begin", [12345680, 12345680, 0.1, -98765430]), ("long", meter)):
+        made = stage.call(NS + "devices", {"name": "meter " + how})
+        dut.write(f"{how} {stage.ws}/{made['key']}\n")
+        dut.expect_exact("BEGIN 1")
+        dut.expect_exact("LINE 1", timeout=30)
+        for v in meter:
+            told(dut, f"measured temp {v}", "MEASURED 1")
+            time.sleep(1.2)
+        stage.call(NS + "desired", {"to": made["id"], "set": {"every": 1}})
+        end = time.time() + 30
+        while len(values(stage, made)) < 4 and time.time() < end:
+            time.sleep(0.5)
+        assert [p[1] for p in values(stage, made)] == kept, how
+    # More at once than it holds: the oldest go, the rest arrives.
+    told(dut, "fill 30", "FILLED 20 lost=", timeout=60)
+    end = time.time() + 30
+    while [p[1] for p in values(stage, made)][-1] != 129 and time.time() < end:
+        time.sleep(0.5)
+    assert [p[1] for p in values(stage, made)][4:] == [110 + i for i in range(20)]
 
 
 def told_at_once(dut, stage):

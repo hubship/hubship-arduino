@@ -202,9 +202,9 @@ HubShipSide::HubShipSide() {
 HubShipDevice::HubShipDevice(Client &net) : _net(net) { _host[0] = _path[0] = 0; }
 
 // The store may hold what was in it before the sleep; or nothing yet; or something of another size (a new program).
-void HubShipSide::hold(HubShipStore *store, char (*names)[16], uint32_t *rows, uint16_t room, uint8_t series) {
-  uint32_t magic = MAGIC ^ ((uint32_t)room << 8) ^ series;
-  _s = store; _names = names; _rows = rows; _room = room; _series = series;
+void HubShipSide::hold(HubShipStore *store, char (*names)[16], uint32_t *rows, uint16_t room, uint8_t series, bool wide) {
+  uint32_t magic = MAGIC ^ ((uint32_t)room << 8) ^ series ^ (wide ? 0x80000000u : 0);
+  _s = store; _names = names; _rows = rows; _room = room; _series = series; _long = wide;
   if (_s->magic == magic) return;
   memset((void *)_s, 0, sizeof *_s);
   memset(names, 0, (size_t)series * 16);
@@ -288,6 +288,16 @@ bool HubShipSide::state(const char *key, long number) {
   return stateJson(key, v);
 }
 
+double HubShipSide::valueAt(const uint32_t *row, uint8_t k) const {
+  if (!_long) return asFloat(row[1 + k]);
+  double v;
+  memcpy(&v, row + 1 + 2 * k, sizeof v);
+  return v;
+}
+void HubShipSide::setAt(uint32_t *row, uint8_t k, double value) {
+  if (_long) memcpy(row + 1 + 2 * k, &value, sizeof value); else row[1 + k] = asBits((float)value);
+}
+
 bool HubShipSide::measured(const char *name, double value) {
   if (!*name || strlen(name) >= sizeof _names[0] || !isfinite(value)) return false;
   uint8_t i = 0;
@@ -297,13 +307,13 @@ bool HubShipSide::measured(const char *name, double value) {
   uint32_t now = tenths();
   // Together with what was measured a moment ago, unless that has been sent already.
   uint32_t last = _s->first + _s->count - 1, *row = _s->count && last > _s->heard ? rowAt(last) : nullptr;
-  if (!row || last <= _sentRows || now - row[0] >= 10 || !isnan(asFloat(row[1 + i]))) {
+  if (!row || last <= _sentRows || now - row[0] >= 10 || !isnan(valueAt(row, i))) {
     if (_s->count == _room) { _s->head = (_s->head + 1) % _room; _s->first++; _s->count--; _s->lost++; } // the oldest goes
     row = rowAt(_s->first + _s->count++);
     row[0] = now;
-    for (uint8_t k = 0; k < _series; k++) row[1 + k] = asBits(NAN);
+    for (uint8_t k = 0; k < _series; k++) setAt(row, k, NAN);
   }
-  row[1 + i] = asBits((float)value);
+  setAt(row, i, value);
   return true;
 }
 
@@ -359,7 +369,7 @@ void HubShipSide::tell(char *out, size_t room, size_t &at, uint32_t msg, bool st
   uint32_t from = _s->heard + 1 > _s->first ? _s->heard + 1 : _s->first, n = _s->first + _s->count - from;
   uint8_t used = 0;
   while (used < _series && _names[used][0]) used++;
-  size_t head = 140 + 24 * used, one = 12 + 14 * used, space = half ? (room - at) / 2 : room - at;
+  size_t head = 140 + 24 * used, one = 12 + (_long ? 20 : 14) * used, space = half ? (room - at) / 2 : room - at;
   if (space < head + one) space = room - at;
   uint32_t most = space > head ? (space - head) / one : 0;
   if (n && !most && head + one + 64 < HUBSHIP_BUFFER) _left = true;
@@ -372,8 +382,8 @@ void HubShipSide::tell(char *out, size_t room, size_t &at, uint32_t msg, bool st
     for (uint8_t k = 0; k < used; k++) {
       put(out, room, at, "],\"%s\":[", _names[k]);
       for (uint32_t i = 0; i < n; i++) {
-        float v = asFloat(rowAt(from + i)[1 + k]);
-        if (isnan(v)) put(out, room, at, "%snull", i ? "," : ""); else put(out, room, at, "%s%.7g", i ? "," : "", (double)v);
+        double v = valueAt(rowAt(from + i), k);
+        if (isnan(v)) put(out, room, at, "%snull", i ? "," : ""); else put(out, room, at, _long ? "%s%.12g" : "%s%.7g", i ? "," : "", v);
       }
     }
     put(out, room, at, "]}");
