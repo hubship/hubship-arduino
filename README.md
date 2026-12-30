@@ -1,40 +1,42 @@
 # HubShip (Arduino)
 
-端末の側の約束を、Arduino のライブラリにしたものです。ESP32 向けに書いてあります。
+[日本語](README.ja.md)
 
-- ほかのライブラリを使いません。TLS を話せる `Client`（ESP32 なら `NetworkClientSecure`）だけが要ります。WebSocket、HTTP、JSON の読み取りは、[src/HubShip.cpp](src/HubShip.cpp) の中に入っています。
-- 根の証明書は、ESP32 のコアに入っている束を使います（`net.useBuiltinCACertBundle()`）。貼りつけるものも、期限で入れ替えるものもありません。
-- 道は2つです。`wss://…` はつないだまま（言ったことが1秒以内に届く）。`https://…` はときどき送る（眠る端末向け）。
-- **値とできごとは、ハブが「書いた」「聞いた」と答えるまで、手放しません。** 線が切れても、ハブが置き直されても、入れ物に空きがあるかぎり失いません。眠る端末は、これを眠りで消えないところに置きます（`RTC_DATA_ATTR HubShipKeep<200, 2> kept;`）。
-- 数は、7桁まで残します（1つ4バイト）。電力量計の合計のような長い数は、`HubShipKeepLong<200, 2> kept;` にすると、12桁まで残ります（1つ8バイト。同じメモリーに入る数は、半分近くになります）。
-- 時計は合わせなくてかまいません。「何秒前に」で送ります。
-- 動きはじめたあとは、メモリを取りません（`String` を使いません）。
-- 画面に出す絵などのファイルを、ハブから受け取れます（`device.onFile("image", …)`）。線が切れたら、続きから受け取ります。
-- **中継になれます。** インターネットに直接つながらない端末の分を、まとめて話します（`HubShipSide c1; device.behind("c1", c1);`）。後ろの端末にも、値、できごと、状態、指示があり、`device` と同じ呼び方で使えます。1つの通に入りきらない分は、続けて次の通で送ります。メモリは、後ろの1台につき約 3 KB です。
-- **自分のプログラムも、ハブから受け取れます**（ESP32。[src/HubShipUpdate.h](src/HubShipUpdate.h)）。新しいプログラムは、ハブと話せて、はじめて本採用になります。動かなければ、前のプログラムに自分で戻ります。
+The device's side of the agreement with [HubShip](https://github.com/hubship/hubship), as a library for Arduino. It is written for the ESP32.
 
-使い方は [src/HubShip.h](src/HubShip.h) のはじめと、見本（[つないだまま](examples/Connected/Connected.ino)、[眠る端末](examples/Sleeping/Sleeping.ino)、[何台も、自分で加わる](examples/Joining/Joining.ino)、[プログラムを受け取る](examples/Updating/Updating.ino)、[中継](examples/Relay/Relay.ino)）にあります。
+- It uses no other library. All it needs is a `Client` that speaks TLS (`NetworkClientSecure` on an ESP32). WebSocket, HTTP and reading JSON are inside [src/HubShip.cpp](src/HubShip.cpp).
+- For root certificates it uses the bundle in the ESP32 core (`net.useBuiltinCACertBundle()`). There is nothing to paste in, and nothing to replace when it expires.
+- There are two roads. `wss://…` stays connected (what is said arrives within a second). `https://…` sends now and then (for devices that sleep).
+- **It does not let go of values and Events until HubShip answers "written" and "heard".** Even if the line is cut or HubShip is installed anew, nothing is lost as long as there is room in the store. A device that sleeps keeps the store where sleep does not erase it (`RTC_DATA_ATTR HubShipKeep<200, 2> kept;`).
+- Numbers keep 7 digits (4 bytes each). For long numbers, such as the total of an electricity meter, `HubShipKeepLong<200, 2> kept;` keeps up to 12 (8 bytes each, so nearly half as many fit into the same memory).
+- The clock need not be set. It sends "how many seconds ago".
+- Once it is running, it takes no more memory (it does not use `String`).
+- It can receive files from HubShip, such as pictures for a screen (`device.onFile("image", …)`). If the line is cut, it goes on from where it was.
+- **It can be a relay.** It talks for devices that cannot connect to the internet directly, together (`HubShipSide c1; device.behind("c1", c1);`). The devices behind it have values, Events, State and Commands, too, and are used with the same calls as `device`. What does not fit into one message goes into the next. It takes about 3 KB of memory for each device behind it.
+- **It can receive its own program from HubShip, too** (ESP32. [src/HubShipUpdate.h](src/HubShipUpdate.h)). A new program is accepted for good only once it could talk with HubShip. If it does not work, the device goes back to the earlier program by itself.
 
-## 電波
+How to use it is at the beginning of [src/HubShip.h](src/HubShip.h) and in the examples: [staying connected](examples/Connected/Connected.ino), [a device that sleeps](examples/Sleeping/Sleeping.ino), [many devices that join by themselves](examples/Joining/Joining.ino), [receiving a program](examples/Updating/Updating.ino), [a relay](examples/Relay/Relay.ino).
 
-同じ名前の Wi-Fi の親機が何台もあるとき、ESP32 は、強い親機ではなく、先に見つけた親機につなぎます。遠い親機につながると、小さな値は送れても、プログラムのような大きなファイルは途中で止まります（実機で、-41 dBm が再起動のあと -80 dBm になり、受け取りが進まなくなりました）。`WiFi.begin()` の前に `WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);` を書くと、全部を探してから、いちばん強い親機を選びます。その分、つながるまでに時間がかかるので、電池で眠る端末の見本には入れていません。
+## The signal
 
-## 確かめ
+When several Wi-Fi access points have the same name, an ESP32 connects not to the strongest but to the first one it finds. Connected to a distant one, it can send small values, but large files such as programs stop halfway (on real hardware, -41 dBm became -80 dBm after a restart, and receiving no longer went on). With `WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);` before `WiFi.begin()`, it looks at all of them first and chooses the strongest. Connecting takes longer that way, so it is not in the example for devices that sleep on a battery.
 
-`tests/` は pytest で動きます（[pytest-embedded-arduino-cli](https://github.com/tanakamasayuki/pytest-embedded-arduino-cli)）。コアの取り寄せ、書き込み、機材のロックは、pytest がします。相手になる本体は、テストが自分で起動します（[hubship](https://github.com/hubship/hubship) の `test/stage.mjs`。となりに `hubship` として置くか、環境変数 `HUBSHIP` で場所を教えます）。
+## Tests
+
+`tests/` runs with pytest ([pytest-embedded-arduino-cli](https://github.com/tanakamasayuki/pytest-embedded-arduino-cli)). pytest fetches the core, writes to the board and locks the equipment. The tests start the other side themselves (`test/stage.mjs` of [hubship](https://github.com/hubship/hubship). Place it next to this one as `hubship`, or say where it is with the environment variable `HUBSHIP`).
 
 ```sh
 cd tests
-uv run pytest device                                    # パソコンの上で（host-arduino-core）。機材は要りません
-uv run --env-file .env pytest device --profile esp32    # 実機。本体はこのパソコンの上（ローカルのネットワーク越し、TLS なし）
-uv run --env-file .env pytest update --profile esp32    # 実機だけ。プログラムの入れ替えと、動かないプログラムからの戻り
-TEST_STAGE=account uv run --env-file .env pytest device --profile esp32   # 実機と、自分の Cloudflare のアカウント（TLS）
+uv run pytest device                                    # on your computer (host-arduino-core). No equipment needed
+uv run --env-file .env pytest device --profile esp32    # a real board. The other side is on this computer (over the local network, without TLS)
+uv run --env-file .env pytest update --profile esp32    # a real board only. Replacing the program, and coming back from one that does not work
+TEST_STAGE=account uv run --env-file .env pytest device --profile esp32   # a real board and your own Cloudflare account (TLS)
 ```
 
-`.env` は [tests/.env.example](tests/.env.example) を写して作ります。`TEST_STAGE=account` は、ログインしているアカウントにワーカーを1つ置き、終わると消します。
+Make `.env` from a copy of [tests/.env.example](tests/.env.example). `TEST_STAGE=account` installs one Worker in the account you are signed in to, and removes it at the end.
 
-## まだないもの
+## Not there yet
 
-- 中継の後ろの端末に、ファイルを届けること（`onFile` は、線を持つ端末だけ）。JavaScript と Python のライブラリには、あります。
-- ESP32 のほかのボードでの確かめ。
-- 1つの通が `HUBSHIP_BUFFER`（既定 2048 バイト）を超えたときは、その通を捨てます。中継は、1つの通に入れる台数を減らして、もう一度聞きます。
+- Handing files to devices behind a relay (`onFile` is only for the device that has the line). The JavaScript and Python libraries have it.
+- Checks on boards other than the ESP32.
+- A message larger than `HUBSHIP_BUFFER` (2048 bytes if nothing is set) is thrown away. A relay then puts fewer devices into one message and asks again.
