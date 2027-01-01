@@ -55,4 +55,4 @@ cp .env.example .env    # and fill it in
 uv run --env-file .env pytest device --profile esp32 -s
 ```
 
-`ONLY="refused away"` runs just these parts. With `TEST_CONNECT_URL`, a connection URL of a HubShip on Cloudflare, it also connects over the internet.
+`ONLY="refused away"` runs just these parts. With `TEST_CONNECT_URL`, a connection URL of a HubShip on Cloudflare, it also connects over the internet. With `TEST_CONSOLE_FILE`, a file with the console URL of one that asks for no login, it also hands out a program from there.

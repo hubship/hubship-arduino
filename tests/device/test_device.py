@@ -4,9 +4,11 @@ uv run --env-file .env pytest device --profile esp32         (see .env.example)
 """
 import base64
 import hashlib
+import json
 import os
 import re
 import time
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 
@@ -41,7 +43,7 @@ def begin(dut, stand, id, hurry=10):
 # One test: the sketch is written to the board once, and all of it uses that.
 def test_device(dut, stand, liar):
     only = os.environ.get("ONLY", "").split()  # ONLY="refused away": just these parts
-    for part in (both_ways, refused, away, answer_lost, commands_once, kept, sleeping, silent, certificate, program, real):
+    for part in (both_ways, refused, away, answer_lost, commands_once, kept, sleeping, silent, certificate, program, real, handed):
         if only and part.__name__ not in only:
             continue
         began = time.time()
@@ -260,3 +262,49 @@ def program(dut, stand):
     give("5.0", patched(one, "five", "good"))  # and a good one again, after all that
     dut.expect_exact("PROGRAM five good", timeout=180)
     dut.expect_exact("program 5.0 stays", timeout=30)
+
+
+def handed(dut, stand):
+    """A program handed out from the console of a HubShip on Cloudflare. TEST_CONSOLE_FILE: a file with its console URL (no login there)."""
+    file = os.environ.get("TEST_CONSOLE_FILE")
+    if not file:
+        return print("\nno TEST_CONSOLE_FILE: not run")
+    console = Path(file).read_text().strip()
+    origin = "/".join(console.split("/")[:3])
+
+    def call(path, body=None):
+        raw = body if isinstance(body, (bytes, type(None))) else json.dumps(body).encode()
+        q = urllib.request.Request(f"{console}api/{path}", raw, {"Origin": origin, "User-Agent": "test", "Content-Type": "application/octet-stream"})
+        with urllib.request.urlopen(q, timeout=60) as r:
+            return json.load(r)
+
+    def me():
+        return next(d for d in call("devices")["devices"] if d["identifier"] == "handed")
+
+    one, files = BUILT.read_bytes(), []
+
+    def give(version, data):
+        f = call(f"files?name=program-{version}.bin", data)
+        files.append(f["id"])
+        call("program", {"to": me()["id"], "version": version, "url": f"{origin}/{f['url']}"})
+
+    connect = f"{origin}/{call('connections')['connect'][0]['url']}"
+    insist(dut, f"begin {connect} handed 1", "AS NEW")
+    dut.expect_exact("LOG the line is open", timeout=60)
+    try:
+        began = time.time()
+        give("2.0", patched(one, "two", "good"))
+        dut.expect_exact("PROGRAM two good", timeout=240)
+        print(f"\n{len(one)} bytes, and running after {time.time() - began:.0f} s")
+        dut.expect_exact("program 2.0 stays", timeout=60)
+        assert until(lambda: me()["version"] == "2.0", 30)
+        give("3.0", patched(one, "bad", "crash"))  # stops at once: back to the one before
+        dut.expect_exact("PROGRAM bad crash", timeout=240)
+        dut.expect_exact("PROGRAM two good", timeout=60)
+        dut.expect_exact("program 3.0 did not work", timeout=60)
+        dut.expect_exact("the line is open", timeout=60)
+        assert me()["version"] == "2.0"
+    finally:
+        for f in files:
+            call(f"files/{f}/remove", {})
+        call(f"devices/{me()['id']}/remove", {})
