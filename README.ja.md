@@ -2,41 +2,57 @@
 
 [English](README.md)
 
-端末の側の約束を、Arduino のライブラリにしたものです。ESP32 向けに書いてあります。
+ESP32 の入ったボードを、自分の [HubShip](https://github.com/HubShip/HubShip) につなぐライブラリです。「これを送る」「届いたら、これをする」だけを書けば、残りはライブラリが受け持ちます。
 
-- ほかのライブラリを使いません。TLS を話せる `Client`（ESP32 なら `NetworkClientSecure`）だけが要ります。WebSocket、HTTP、JSON の読み取りは、[src/HubShip.cpp](src/HubShip.cpp) の中に入っています。
-- 根の証明書は、ESP32 のコアに入っている束を使います（`net.useBuiltinCACertBundle()`）。貼りつけるものも、期限で入れ替えるものもありません。
-- 道は2つです。`wss://…` はつないだまま（言ったことが1秒以内に届く）。`https://…` はときどき送る（眠る端末向け）。
-- **値とできごとは、HubShip が「書いた」「聞いた」と答えるまで、手放しません。** 線が切れても、HubShip が置き直されても、入れ物に空きがあるかぎり失いません。眠る端末は、これを眠りで消えないところに置きます（`RTC_DATA_ATTR HubShipKeep<200, 2> kept;`）。
-- 数は、7桁まで残します（1つ4バイト）。電力量計の合計のような長い数は、`HubShipKeepLong<200, 2> kept;` にすると、12桁まで残ります（1つ8バイト。同じメモリーに入る数は、半分近くになります）。
-- 時計は合わせなくてかまいません。「何秒前に」で送ります。
-- 動きはじめたあとは、メモリを取りません（`String` を使いません）。
-- 画面に出す絵などのファイルを、HubShip から受け取れます（`device.onFile("image", …)`）。線が切れたら、続きから受け取ります。
-- **中継になれます。** インターネットに直接つながらない端末の分を、まとめて話します（`HubShipSide c1; device.behind("c1", c1);`）。後ろの端末にも、値、できごと、状態、指示があり、`device` と同じ呼び方で使えます。1つの通に入りきらない分は、続けて次の通で送ります。メモリは、後ろの1台につき約 3 KB です。
-- **自分のプログラムも、HubShip から受け取れます**（ESP32。[src/HubShipUpdate.h](src/HubShipUpdate.h)）。新しいプログラムは、HubShip と話せて、はじめて本採用になります。動かなければ、前のプログラムに自分で戻ります。
+```cpp
+#include <WiFi.h>
+#include <HubShip.h>
 
-使い方は [src/HubShip.h](src/HubShip.h) のはじめと、見本（[つないだまま](examples/Connected/Connected.ino)、[眠る端末](examples/Sleeping/Sleeping.ino)、[何台も、自分で加わる](examples/Joining/Joining.ino)、[プログラムを受け取る](examples/Updating/Updating.ino)、[中継](examples/Relay/Relay.ino)）にあります。
+HubShip hub;
 
-## 電波
+void setup() {
+  // … Wi-Fi につなぐ …
+  hub.onSettings([](JsonObjectConst s) { /* s["light"] を見て、そのとおりにする */ });
+  hub.onCommand("beep", [](JsonObjectConst args) { /* 実行する */ return true; });
+  hub.begin("https://<アドレス>/<接続用>");
+}
 
-同じ名前の Wi-Fi の親機が何台もあるとき、ESP32 は、強い親機ではなく、先に見つけた親機につなぎます。遠い親機につながると、小さな値は送れても、プログラムのような大きなファイルは途中で止まります（実機で、-41 dBm が再起動のあと -80 dBm になり、受け取りが進まなくなりました）。`WiFi.begin()` の前に `WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);` を書くと、全部を探してから、いちばん強い親機を選びます。その分、つながるまでに時間がかかるので、電池で眠る端末の見本には入れていません。
+void loop() {
+  hub.loop();
+  // 送りたいときに hub.send("climate", record);
+}
+```
 
-## 確かめ
+見本: [値を送る](examples/Basic/Basic.ino)、[画面とボタンで動かすライト](examples/Control/Control.ino)、[眠るボード](examples/Battery/Battery.ino)。使い方は、ガイドの[ボードをつなぐ](https://github.com/HubShip/HubShip/blob/main/docs/guide/board.ja.md)と[ライブラリ](https://github.com/HubShip/HubShip/blob/main/docs/guide/library.ja.md)にあります。
 
-`tests/` は pytest で動きます（[pytest-embedded-arduino-cli](https://github.com/tanakamasayuki/pytest-embedded-arduino-cli)）。コアの取り寄せ、書き込み、機材のロックは、pytest がします。相手になる本体は、テストが自分で起動します（[hubship](https://github.com/hubship/hubship) の `test/stage.mjs`。となりに `hubship` として置くか、環境変数 `HUBSHIP` で場所を教えます）。
+## 受け持つこと
+
+- 接続して専用の URL を受け取り、電源を切っても、深く眠っても残る所にしまう。断られたら接続し直し、断られた分をもう一度送る。
+- つながらない間は、レコードを、測った時刻と一緒にメモリーにためる。いっぱいになったら古いものから捨てる（捨てた数は `hub.dropped()`）。
+- やり直す間隔を、だんだん延ばす。
+- 設定を、いつも全体で渡す。コマンドは、2回届いても、そのコマンドでボードが再起動しても、1回だけ実行する。
+- 相手の証明書を、ESP32 のコアに入っているルート証明書で確かめる。
+- 新しいプログラムを HubShip から受け取る。5分以内に HubShip につながらないか、その前に止まったら、前のプログラムに戻る。
+
+## 知っておくこと
+
+- 通信は、別のタスクが受け持ちます。通信が遅くても、`hub.loop()` はすぐ戻ります。受け取る所は、`hub.loop()` と `hub.sync()` の中から呼ばれます。
+- `hub.onLog(f)` で、ライブラリが何をしているかを、言葉で受け取れます。URL は出ません。
+- `begin()` の前に `hub.version("1.0.0")` と書くと、デバイスのページに版が出ます。HubShip から届いたプログラムは、そこで付けた版になります。
+- 暗号化した接続には、空きメモリーが約 50 KB 要ります。足りなくなる前に、レコードを捨てます。
+- プログラムの入れ替えには、プログラムの置き場所が2つある割り方（Partition Scheme）が要ります。たいていの割り方は、そうなっています。
+- このライブラリの入ったプログラムは、ArduinoOTA などほかの方法で送り込んだときも、HubShip につながるまでは「試し」です。5分より長く待たせたいときは、スケッチに `extern "C" uint32_t hubShipTrialSeconds() { return 600; }` と書きます。
+
+[ArduinoJson](https://arduinojson.org/) 7 と、ESP32 のコア 3 が要ります。
+
+## テスト
+
+[pytest-embedded-arduino-cli](https://github.com/tanakamasayuki/pytest-embedded-arduino-cli) を使い、実機で動かします。相手は、[通信の決まり](https://github.com/HubShip/HubShip/blob/main/docs/guide/protocol.ja.md)どおりに答え、わざと具合を悪くもできる代わりのもの（[HubShip](https://github.com/HubShip/HubShip) の `test/stand-in.mjs`）です。そのリポジトリを、となりに `hubship` という名前で置くか、環境変数 `HUBSHIP` で場所を教えます。
 
 ```sh
 cd tests
-uv run pytest device                                    # パソコンの上で（host-arduino-core）。機材は要りません
-uv run --env-file .env pytest device --profile esp32    # 実機。本体はこのパソコンの上（ローカルのネットワーク越し、TLS なし）
-uv run --env-file .env pytest update --profile esp32    # 実機だけ。プログラムの入れ替えと、動かないプログラムからの戻り
-TEST_STAGE=account uv run --env-file .env pytest device --profile esp32   # 実機と、自分の Cloudflare のアカウント（TLS）
+cp .env.example .env    # 中身を書きます
+uv run --env-file .env pytest device --profile esp32 -s
 ```
 
-`.env` は [tests/.env.example](tests/.env.example) を写して作ります。`TEST_STAGE=account` は、ログインしているアカウントにワーカーを1つ置き、終わると消します。
-
-## まだないもの
-
-- 中継の後ろの端末に、ファイルを届けること（`onFile` は、線を持つ端末だけ）。JavaScript と Python のライブラリには、あります。
-- ESP32 のほかのボードでの確かめ。
-- 1つの通が `HUBSHIP_BUFFER`（既定 2048 バイト）を超えたときは、その通を捨てます。中継は、1つの通に入れる台数を減らして、もう一度聞きます。
+`ONLY="refused away"` を付けると、その部分だけを流します。`TEST_CONNECT_URL` に、Cloudflare に置いた HubShip の接続用の URL を入れると、インターネットごしの接続も確かめます。

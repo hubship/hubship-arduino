@@ -2,41 +2,57 @@
 
 [日本語](README.ja.md)
 
-The device's side of the agreement with [HubShip](https://github.com/hubship/hubship), as a library for Arduino. It is written for the ESP32.
+Connects a board with an ESP32 to your own [HubShip](https://github.com/HubShip/HubShip). You write what to send and what to do when something arrives. The library does the rest.
 
-- It uses no other library. All it needs is a `Client` that speaks TLS (`NetworkClientSecure` on an ESP32). WebSocket, HTTP and reading JSON are inside [src/HubShip.cpp](src/HubShip.cpp).
-- For root certificates it uses the bundle in the ESP32 core (`net.useBuiltinCACertBundle()`). There is nothing to paste in, and nothing to replace when it expires.
-- There are two roads. `wss://…` stays connected (what is said arrives within a second). `https://…` sends now and then (for devices that sleep).
-- **It does not let go of values and Events until HubShip answers "written" and "heard".** Even if the line is cut or HubShip is installed anew, nothing is lost as long as there is room in the store. A device that sleeps keeps the store where sleep does not erase it (`RTC_DATA_ATTR HubShipKeep<200, 2> kept;`).
-- Numbers keep 7 digits (4 bytes each). For long numbers, such as the total of an electricity meter, `HubShipKeepLong<200, 2> kept;` keeps up to 12 (8 bytes each, so nearly half as many fit into the same memory).
-- The clock need not be set. It sends "how many seconds ago".
-- Once it is running, it takes no more memory (it does not use `String`).
-- It can receive files from HubShip, such as pictures for a screen (`device.onFile("image", …)`). If the line is cut, it goes on from where it was.
-- **It can be a relay.** It talks for devices that cannot connect to the internet directly, together (`HubShipSide c1; device.behind("c1", c1);`). The devices behind it have values, Events, State and Commands, too, and are used with the same calls as `device`. What does not fit into one message goes into the next. It takes about 3 KB of memory for each device behind it.
-- **It can receive its own program from HubShip, too** (ESP32. [src/HubShipUpdate.h](src/HubShipUpdate.h)). A new program is accepted for good only once it could talk with HubShip. If it does not work, the device goes back to the earlier program by itself.
+```cpp
+#include <WiFi.h>
+#include <HubShip.h>
 
-How to use it is at the beginning of [src/HubShip.h](src/HubShip.h) and in the examples: [staying connected](examples/Connected/Connected.ino), [a device that sleeps](examples/Sleeping/Sleeping.ino), [many devices that join by themselves](examples/Joining/Joining.ino), [receiving a program](examples/Updating/Updating.ino), [a relay](examples/Relay/Relay.ino).
+HubShip hub;
 
-## The signal
+void setup() {
+  // … join the Wi-Fi …
+  hub.onSettings([](JsonObjectConst s) { /* look at s["light"] and do as it says */ });
+  hub.onCommand("beep", [](JsonObjectConst args) { /* do it */ return true; });
+  hub.begin("https://<address>/<connection>");
+}
 
-When several Wi-Fi access points have the same name, an ESP32 connects not to the strongest but to the first one it finds. Connected to a distant one, it can send small values, but large files such as programs stop halfway (on real hardware, -41 dBm became -80 dBm after a restart, and receiving no longer went on). With `WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);` before `WiFi.begin()`, it looks at all of them first and chooses the strongest. Connecting takes longer that way, so it is not in the example for devices that sleep on a battery.
+void loop() {
+  hub.loop();
+  // whenever you want to send: hub.send("climate", record);
+}
+```
+
+Examples: [sending a value](examples/Basic/Basic.ino), [a light moved from the screen and with a button](examples/Control/Control.ino), [a board that sleeps](examples/Battery/Battery.ino). Everything else is in the guide: [Connect a board](https://github.com/HubShip/HubShip/blob/main/docs/guide/board.md), [The library](https://github.com/HubShip/HubShip/blob/main/docs/guide/library.md).
+
+## What it takes care of
+
+- Connects, receives a URL of its own, and keeps it over a power cut and a deep sleep. When refused, it connects again and sends what was refused once more.
+- While there is no connection, holds records in memory, each with the time at which it was measured. When memory is full, the oldest go (`hub.dropped()` says how many).
+- Tries again after longer and longer pauses.
+- Hands over the settings always as a whole, and carries out a Command once, even if it arrives twice or restarts the board.
+- Checks the certificate of the other side, with the root certificates of the ESP32 core.
+- Takes a new program from HubShip. If it does not reach HubShip within 5 minutes, or crashes before that, the board goes back to the program before.
+
+## Good to know
+
+- The talking is done by a task of its own, so `hub.loop()` returns at once even when the network is slow. What receives is called from `hub.loop()` and `hub.sync()`.
+- `hub.onLog(f)` tells what the library is doing, in words. The URLs are never in them.
+- `hub.version("1.0.0")` before `begin()` shows a version on the page of the device. A program that came from HubShip shows the version it was given there.
+- A secure connection needs about 50 KB of free memory. Records are given up before that runs short.
+- A new program needs a partition scheme with two places for a program, as most have.
+- Any program with this library is on trial when it came over the air, also when something else, such as ArduinoOTA, put it there. To give it more than 5 minutes, write `extern "C" uint32_t hubShipTrialSeconds() { return 600; }` in the sketch.
+
+It needs [ArduinoJson](https://arduinojson.org/) 7 and version 3 of the ESP32 core.
 
 ## Tests
 
-`tests/` runs with pytest ([pytest-embedded-arduino-cli](https://github.com/tanakamasayuki/pytest-embedded-arduino-cli)). pytest fetches the core, writes to the board and locks the equipment. The tests start the other side themselves (`test/stage.mjs` of [hubship](https://github.com/hubship/hubship). Place it next to this one as `hubship`, or say where it is with the environment variable `HUBSHIP`).
+They run on a real board with [pytest-embedded-arduino-cli](https://github.com/tanakamasayuki/pytest-embedded-arduino-cli), against a stand-in that speaks the [protocol](https://github.com/HubShip/HubShip/blob/main/docs/guide/protocol.md) and can misbehave on purpose (`test/stand-in.mjs` of [HubShip](https://github.com/HubShip/HubShip); place that repository next to this one as `hubship`, or say where it is with the environment variable `HUBSHIP`).
 
 ```sh
 cd tests
-uv run pytest device                                    # on your computer (host-arduino-core). No equipment needed
-uv run --env-file .env pytest device --profile esp32    # a real board. The other side is on this computer (over the local network, without TLS)
-uv run --env-file .env pytest update --profile esp32    # a real board only. Replacing the program, and coming back from one that does not work
-TEST_STAGE=account uv run --env-file .env pytest device --profile esp32   # a real board and your own Cloudflare account (TLS)
+cp .env.example .env    # and fill it in
+uv run --env-file .env pytest device --profile esp32 -s
 ```
 
-Make `.env` from a copy of [tests/.env.example](tests/.env.example). `TEST_STAGE=account` installs one Worker in the account you are signed in to, and removes it at the end.
-
-## Not there yet
-
-- Handing files to devices behind a relay (`onFile` is only for the device that has the line). The JavaScript and Python libraries have it.
-- Checks on boards other than the ESP32.
-- A message larger than `HUBSHIP_BUFFER` (2048 bytes if nothing is set) is thrown away. A relay then puts fewer devices into one message and asks again.
+`ONLY="refused away"` runs just these parts. With `TEST_CONNECT_URL`, a connection URL of a HubShip on Cloudflare, it also connects over the internet.

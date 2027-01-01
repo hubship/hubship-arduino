@@ -1,926 +1,693 @@
-// See HubShip.h for what this is. The order here: reading JSON, what the device gathers, what comes back, files,
-// the connection that stays open (WebSocket), the visit now and then (HTTP).
+// See HubShip.h for what this is. The order here: small things, what the sketch calls, connecting, the line, what goes
+// out, what comes in, a new program.
 #include "HubShip.h"
-#include <math.h>
-#include <stdarg.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <strings.h>
-#if defined(ARDUINO_ARCH_ESP32)
+#include <HTTPClient.h>
+#include <Network.h>
+#include <Preferences.h>
+#include <Update.h>
+#include <esp_app_desc.h>
+#include <esp_mac.h>
+#include <esp_ota_ops.h>
 #include <esp_random.h>
-#include <esp_rtc_time.h>
-#endif
+#include <esp_rom_crc.h>
+#include <esp_timer.h>
+#include <mbedtls/base64.h>
+#include <stdarg.h>
 
-static_assert(HUBSHIP_BUFFER >= 2048, "HUBSHIP_BUFFER must hold everything a device can gather: 2048 bytes or more");
+#define LOCK std::lock_guard<std::recursive_mutex> lock(_lock)
 
-// ---- reading JSON ----
 namespace {
-const char *blank(const char *p) {
-  while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') p++;
-  return p;
+constexpr int64_t PATIENCE = 20000, QUIET = 45000;  // ms to wait for an answer; ms of silence before asking
+constexpr size_t AT_ONCE = 4096;                    // characters of records in one message
+constexpr size_t KEEP_FREE = 60000, AT_LEAST = 10;  // memory a secure connection needs to come back; records held in any case
+constexpr uint32_t STACK = 10240;
+
+int64_t now() { return esp_timer_get_time() / 1000; }
+double chance() { return esp_random() / 4294967296.0; }
+
+/** "2027-01-01T09:00:00.000+09:00" in ms since 1970. 0: not a time. */
+int64_t when(const char *text) {
+  int y, m, d, h, min, s, n = 0;
+  if (!text || sscanf(text, "%4d-%2d-%2dT%2d:%2d:%2d%n", &y, &m, &d, &h, &min, &s, &n) < 6 || !n) return 0;
+  int ms = 0, digits = 0, sign = 0, oh = 0, om = 0;
+  const char *p = text + n;
+  if (*p == '.') for (p++; isdigit((unsigned char)*p); p++) if (digits < 3) { ms = ms * 10 + (*p - '0'); digits++; }
+  for (; digits && digits < 3; digits++) ms *= 10;
+  if (*p == '+' || *p == '-') { sign = *p == '+' ? 1 : -1; if (sscanf(p + 1, "%2d:%2d", &oh, &om) < 2) sscanf(p + 1, "%2d%2d", &oh, &om); }
+  y -= m <= 2;
+  const int era = y / 400, yoe = y - era * 400, doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1, doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  const int64_t days = (int64_t)era * 146097 + doe - 719468;
+  return ((days * 24 + h - sign * oh) * 60 + min - sign * om) * 60000 + s * 1000 + ms;
 }
-const char *pastString(const char *p) { // p is at the opening quote
-  for (p++; *p && *p != '"'; p++)
-    if (*p == '\\' && p[1]) p++;
-  return *p ? p + 1 : p;
+std::string iso(int64_t ms) {
+  const time_t t = ms / 1000;
+  struct tm at;
+  char out[32];
+  gmtime_r(&t, &at);
+  const size_t n = strftime(out, sizeof out, "%Y-%m-%dT%H:%M:%S", &at);
+  snprintf(out + n, sizeof out - n, ".%03dZ", (int)(ms % 1000));
+  return out;
 }
-int hex4(const char *p) {
-  int v = 0;
-  for (int i = 0; i < 4; i++) {
-    char c = p[i];
-    int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
-    if (d < 0) return -1;
-    v = v * 16 + d;
+std::string quoted(const std::string &text) {
+  JsonDocument d;
+  d.set(text);
+  std::string out;
+  serializeJson(d, out);
+  return out;
+}
+
+// Commands that were carried out, where a restart and a deep sleep do not erase them: one that restarts the board is not
+// carried out again when it is back. (They are gone after a power cut. Writing to flash each time would wear it out.)
+enum : uint8_t { RUNNING, FAILED, WORKED };
+struct Seen {
+  uint32_t whose, count;
+  struct { uint32_t id; uint8_t how; } list[32];
+  uint32_t sum;
+  uint32_t check() const { return esp_rom_crc32_le(0x48756253, (const uint8_t *)this, offsetof(Seen, sum)); }
+  int find(uint32_t id) const { for (uint32_t i = 0; i < count && i < 32; i++) if (list[i].id == id) return i; return -1; }
+  void put(uint32_t id, uint8_t how) {
+    int i = find(id);
+    if (i < 0) {
+      if (count == 32) { memmove(list, list + 1, sizeof list - sizeof list[0]); count--; }
+      i = count++;
+      list[i].id = id;
+    }
+    list[i].how = how;
+    sum = check();
   }
-  return v;
+};
+RTC_NOINIT_ATTR Seen seen;
+
+// ---- a new program is on trial until HubShip has answered it ----
+esp_timer_handle_t trialTimer;
+bool onTrial() {
+  esp_ota_img_states_t state;
+  return esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) == ESP_OK && state == ESP_OTA_IMG_PENDING_VERIFY;
 }
-void put(char *out, size_t room, size_t &at, const char *format, ...) {
-  if (at >= room) return;
-  va_list args;
-  va_start(args, format);
-  int n = vsnprintf(out + at, room - at + 1, format, args);
-  va_end(args);
-  at = n < 0 || at + n > room ? room : at + n;
+std::string mark(const esp_app_desc_t &app) { // which program this is
+  char out[33];
+  for (int i = 0; i < 16; i++) snprintf(out + 2 * i, 3, "%02x", app.app_elf_sha256[i]);
+  return out;
 }
-/** Tenths of a second, evenly, also while the device sleeps; setting the time of day does not change it. */
-uint32_t tenths() {
-#if defined(ARDUINO_ARCH_ESP32)
-  return (uint32_t)(esp_rtc_get_time_us() / 100000ULL) + 1;
-#else
-  static uint32_t last = 0, over = 0; // millis() starts again after 49 days
-  uint32_t now = millis();
-  if (now < last) over++;
-  last = now;
-  return (uint32_t)((((uint64_t)over << 32) | now) / 100) + 1;
-#endif
-}
-uint32_t chance() {
-#if defined(ARDUINO_ARCH_ESP32)
-  return esp_random();
-#else
-  return (uint32_t)random(1, 0x7fffffff);
-#endif
-}
-float asFloat(uint32_t bits) { float f; memcpy(&f, &bits, 4); return f; }
-uint32_t asBits(float f) { uint32_t bits; memcpy(&bits, &f, 4); return bits; }
-const uint32_t MAGIC = 0x48554235; // changes with the layout of HubShipStore
-const uint8_t PARTS = 8;            // of a file, for one question
 } // namespace
 
-const char *HubShipJson::skip(const char *p) {
-  p = blank(p);
-  if (*p == '"') return pastString(p);
-  if (*p == '{' || *p == '[') {
-    int depth = 0;
-    while (*p) {
-      if (*p == '"') { p = pastString(p); continue; }
-      if (*p == '{' || *p == '[') depth++;
-      else if ((*p == '}' || *p == ']') && --depth == 0) return p + 1;
-      p++;
+/** How long a new program may take, from its start, until HubShip has answered it. A sketch may say otherwise. */
+extern "C" __attribute__((weak)) uint32_t hubShipTrialSeconds() { return 300; }
+
+/** The ESP32 core asks this before setup(): true leaves it to us whether a new program is good. The time starts here, so
+ *  that one that never comes out of setup() goes back too. */
+extern "C" bool verifyRollbackLater() {
+  if (onTrial()) {
+    const esp_timer_create_args_t args = {.callback = [](void *) { esp_ota_mark_app_invalid_rollback_and_reboot(); }, .arg = nullptr, .dispatch_method = ESP_TIMER_TASK, .name = "hubship-trial", .skip_unhandled_events = true};
+    if (esp_timer_create(&args, &trialTimer) == ESP_OK) esp_timer_start_once(trialTimer, hubShipTrialSeconds() * 1000000ULL);
+  }
+  return true;
+}
+
+void HubShip::say(const char *format, ...) {
+  if (!_onLog) return;
+  char text[160];
+  va_list args;
+  va_start(args, format);
+  vsnprintf(text, sizeof text, format, args);
+  va_end(args);
+  LOCK;
+  _words.push_back(text); // told from loop(), like everything else
+  if (_words.size() > 20) _words.pop_front();
+}
+
+// ---- what the sketch calls ----
+void HubShip::begin(const char *url, const char *id) {
+  if (_task || !url || strncmp(url, "http", 4)) return;
+  _url = url;
+  if (id) _id = id;
+  else {
+    uint8_t m[6];
+    char text[18];
+    esp_efuse_mac_get_default(m);
+    snprintf(text, sizeof text, "%02x:%02x:%02x:%02x:%02x:%02x", m[0], m[1], m[2], m[3], m[4], m[5]);
+    _id = text;
+  }
+  if (_model.empty()) _model = ESP.getChipModel();
+
+  const uint32_t whose = esp_rom_crc32_le(0, (const uint8_t *)(_url + _id).data(), _url.size() + _id.size());
+  if (seen.sum != seen.check() || seen.whose != whose) { memset(&seen, 0, sizeof seen); seen.whose = whose; }
+  // One that never came to its end: if the board restarted on purpose, that was its end. If it crashed, it failed.
+  const esp_reset_reason_t why = esp_reset_reason();
+  for (auto &s : seen.list) if (s.how == RUNNING) s.how = why == ESP_RST_SW || why == ESP_RST_DEEPSLEEP ? WORKED : FAILED;
+  seen.sum = seen.check();
+
+  startProgram();
+  if (!_program.empty()) _version = _program;
+  Preferences kept;
+  if (kept.begin("hubship", true)) {
+    // Another connection, model or version than last time: connect anew, so that HubShip hears of it.
+    if (kept.getString("for", "") == (std::to_string(whose) + _model + "\n" + _version).c_str()) _own = kept.getString("url", "").c_str();
+    kept.end();
+  }
+  _tls.useBuiltinCACertBundle(); // the certificate of the other side is checked
+  _tls.setHandshakeTimeout(PATIENCE / 1000);
+  xTaskCreate([](void *me) { ((HubShip *)me)->run(); }, "hubship", STACK, this, 1, &_task);
+}
+
+void HubShip::loop() { work(); }
+
+bool HubShip::sync(uint32_t timeoutMs) {
+  if (!_task) return false;
+  const int64_t until = now() + timeoutMs;
+  const uint32_t before = _failed;
+  if (_short) { _hurried = true; poke(); } // only the network: try now
+  for (;;) {
+    work();
+    if (idle()) return true;
+    if (!fetching() && (_failed != before || now() > until)) return false;
+    delay(5);
+  }
+}
+
+bool HubShip::send(const char *channel, const JsonDocument &record) {
+  if (!channel || !*channel || !record.is<JsonObjectConst>()) return false;
+  Record r{channel, "", now(), 0};
+  serializeJson(record, r.data);
+  LOCK;
+  _records.push_back(std::move(r));
+  // Memory is full: the oldest goes, but not one that is on its way.
+  while (!room() && _records.size() > AT_LEAST && _records.size() > _sentRecords + 1) {
+    size_t oldest = 0;
+    if (_flying && _sentRecords) for (size_t i = 0, same = 0; i < _records.size(); i++) { // those on their way are the first of their channel
+      if (_records[i].channel == _records[0].channel && same < _sentRecords) { same++; continue; }
+      oldest = i;
+      break;
     }
-    return p;
+    _records.erase(_records.begin() + oldest);
+    _dropped++;
   }
-  while (*p && !strchr(",}] \n\r\t", *p)) p++;
-  return p;
+  if (_dropped && !room()) say("no more memory: %lu records dropped so far", (unsigned long)_dropped);
+  poke();
+  return true;
 }
+bool HubShip::room() { return ESP.getFreeHeap() > (_ready ? KEEP_FREE / 2 : KEEP_FREE); }
 
-const char *HubShipJson::find(const char *json, const char *key) {
-  if (!json) return nullptr;
-  const char *p = blank(json);
-  if (*p != '{') return nullptr;
-  p = blank(p + 1);
-  size_t n = strlen(key);
-  while (*p == '"') {
-    const char *end = pastString(p);
-    bool match = (size_t)(end - p) == n + 2 && !strncmp(p + 1, key, n);
-    p = blank(end);
-    if (*p != ':') return nullptr;
-    p = blank(p + 1);
-    if (match) return p;
-    p = blank(skip(p));
-    if (*p != ',') return nullptr;
-    p = blank(p + 1);
+void HubShip::changed() { // what comes from HubShip from now on is compared with this
+  if (_had) {
+    JsonDocument all;
+    deserializeJson(all, _given);
+    over(all);
+    _given.clear();
+    serializeJson(all, _given);
   }
-  return nullptr;
+  poke();
+}
+void HubShip::report(const JsonDocument &state) {
+  LOCK;
+  _report.clear();
+  serializeJson(state, _report);
+  poke();
 }
 
-const char *HubShipJson::item(const char *array, int i) {
-  if (!array) return nullptr;
-  const char *p = blank(array);
-  if (*p != '[') return nullptr;
-  for (p = blank(p + 1); *p && *p != ']'; p = blank(p + 1)) {
-    if (!i--) return p;
-    p = blank(skip(p));
-    if (*p != ',') return nullptr;
-  }
-  return nullptr;
+bool HubShip::pending() { return !_done.empty() || _change.size() || (!_report.empty() && _report != _reported) || !_records.empty(); }
+bool HubShip::idle() {
+  LOCK;
+  return _ready && !_flying && !_working && !_fresh && _inbox.empty() && !pending() && !fetching();
+}
+/** A new program is on its way: a board that sleeps must not do so now. */
+bool HubShip::fetching() {
+  LOCK;
+  return _restart || (!_newUrl.empty() && !_newTries);
 }
 
-double HubShipJson::number(const char *json, const char *key, double otherwise) {
-  const char *v = find(json, key);
-  return v && (*v == '-' || (*v >= '0' && *v <= '9')) ? strtod(v, nullptr) : otherwise;
-}
-
-bool HubShipJson::boolean(const char *json, const char *key, bool otherwise) {
-  const char *v = find(json, key);
-  if (v && !strncmp(v, "true", 4)) return true;
-  if (v && !strncmp(v, "false", 5)) return false;
-  return otherwise;
-}
-
-bool HubShipJson::text(const char *json, const char *key, char *out, size_t size) { return textAt(find(json, key), out, size); }
-
-bool HubShipJson::textAt(const char *p, char *out, size_t size) {
-  if (!p || *p != '"' || !size) return false;
-  size_t at = 0;
-  for (p++; *p && *p != '"'; p++) {
-    uint32_t c = (uint8_t)*p;
-    if (c == '\\') {
-      p++;
-      switch (*p) {
-        case 'n': c = '\n'; break;
-        case 't': c = '\t'; break;
-        case 'r': c = '\r'; break;
-        case 'b': c = '\b'; break;
-        case 'f': c = '\f'; break;
-        case 'u': {
-          int hi = hex4(p + 1);
-          if (hi < 0) return false;
-          p += 4;
-          c = hi;
-          if (hi >= 0xD800 && hi < 0xDC00 && p[1] == '\\' && p[2] == 'u') { // two halves of one character
-            int lo = hex4(p + 3);
-            if (lo >= 0xDC00 && lo < 0xE000) { c = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00); p += 6; }
-          }
-          break;
-        }
-        case 0: return false;
-        default: c = (uint8_t)*p; // \" \\ \/
+/** Hands over what came, one thing after the other: the settings first. */
+void HubShip::work() {
+  if (_working) return; // called from something that receives
+  for (;;) {
+    std::string words, settings;
+    Coming c{};
+    enum { NOTHING, WORDS, SETTINGS, COMMAND } what = NOTHING;
+    {
+      LOCK;
+      if (!_words.empty()) { what = WORDS; words = std::move(_words.front()); _words.pop_front(); }
+      else if (_fresh) {
+        JsonDocument all;
+        deserializeJson(all, _settings);
+        over(all);
+        serializeJson(all, settings);
+        _given = settings;
+        _had = true;
+        _fresh = false;
+        what = SETTINGS;
+      } else if (!_inbox.empty()) {
+        c = std::move(_inbox.front());
+        _inbox.pop_front();
+        if (c.expires && _clock && c.expires < now() + _ahead) continue; // too late to mean anything
+        seen.put(c.id, RUNNING); // written down first: one that restarts the board is not carried out again
+        what = COMMAND;
+      } else if (_restart) {
+        ESP.restart();
       }
-      // as UTF-8
-      char u[4];
-      size_t n = 0;
-      if (c < 0x80) u[n++] = c;
-      else if (c < 0x800) { u[n++] = 0xC0 | (c >> 6); u[n++] = 0x80 | (c & 0x3F); }
-      else if (c < 0x10000) { u[n++] = 0xE0 | (c >> 12); u[n++] = 0x80 | ((c >> 6) & 0x3F); u[n++] = 0x80 | (c & 0x3F); }
-      else { u[n++] = 0xF0 | (c >> 18); u[n++] = 0x80 | ((c >> 12) & 0x3F); u[n++] = 0x80 | ((c >> 6) & 0x3F); u[n++] = 0x80 | (c & 0x3F); }
-      if (at + n >= size) return false;
-      memcpy(out + at, u, n);
-      at += n;
+      _working = what != NOTHING;
+    }
+    if (what == NOTHING) return;
+    if (what == WORDS) _onLog(words.c_str());
+    if (what == SETTINGS && _onSettings) {
+      JsonDocument d;
+      deserializeJson(d, settings);
+      _onSettings(d.as<JsonObjectConst>());
+    }
+    if (what == COMMAND) {
+      bool ok = false;
+      const Handler *h = nullptr;
+      for (const auto &x : _handlers) if (x.name == c.name) h = &x;
+      if (h) {
+        JsonDocument d;
+        deserializeJson(d, c.args);
+        ok = h->fn(d.as<JsonObjectConst>());
+      } else say("no such Command here: %s", c.name.c_str());
+      LOCK;
+      seen.put(c.id, ok ? WORKED : FAILED);
+      _done.push_back({c.id, ok});
+      poke();
+    }
+    _working = false;
+  }
+}
+
+// ---- connecting: all from here on runs in the task ----
+void HubShip::wait(int64_t ms) {
+  for (const int64_t until = now() + ms; now() < until && !(_short && _hurried);) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(std::min<int64_t>(until - now(), 1000)));
+  _short = false;
+  _hurried = false;
+}
+
+void HubShip::run() {
+  bool away = false; // the network was there, and went
+  for (;;) {
+    if (!Network.isOnline()) {
+      if (_ownSince || _failures) away = true;
+      _failed = _failed + 1;
+      _short = false;
+      wait(500);
       continue;
     }
-    if (at + 1 >= size) return false;
-    out[at++] = c;
+    if (away) { away = false; wait(chance() * 5000 / _hurry); } // the router is back: not all boards at the same moment
+    fetchProgram();
+    _hurried = false;
+    const int64_t began = now();
+    bool served = false;
+    Trouble why = _own.empty() ? connect() : NONE;
+    if (why == NONE) {
+      served = line(why);
+      _failures = served && now() - began > 30000 ? 0 : _failures + 1;
+    } else _failures++;
+    double seconds = std::min(1 << std::min<uint32_t>(_failures ? _failures - 1 : 0, 9), 300) * (0.5 + chance() / 2);
+    if (why == REFUSED) { // at once the first time, then after 1, 2, 4 … minutes. A URL that worked for ten minutes begins anew
+      if (now() - _ownSince > 600000) _refused = 0;
+      _own.clear();
+      if (!_refused++) continue;
+      seconds = std::min(60 * (1 << std::min<uint32_t>(_refused - 2, 6)), 3600) * (1 + chance() / 4);
+    }
+    if (why == AN_HOUR) seconds = 3600 * (1 + chance());
+    if (!_newUrl.empty() && served && !_newNext) continue; // the line was closed to fetch a program
+    say("again in %d s", (int)ceil(seconds));
+    _short = why == NONE || why == NETWORK;
+    if (!served) _failed = _failed + 1;
+    wait(seconds * 1000 / _hurry);
   }
-  out[at] = 0;
-  return *p == '"';
 }
 
-size_t HubShipJson::quote(const char *text, char *out, size_t size) {
-  size_t at = 0;
-  if (size < 3) return 0;
-  out[at++] = '"';
-  for (const uint8_t *p = (const uint8_t *)text; *p; p++) {
-    if (at + 8 >= size) return 0; // room for the longest escape, the closing quote and the end
-    if (*p == '"' || *p == '\\') { out[at++] = '\\'; out[at++] = *p; }
-    else if (*p < 0x20) at += snprintf(out + at, 7, "\\u%04x", *p);
-    else out[at++] = *p;
+NetworkClient &HubShip::clientFor(const std::string &url) { return url[4] == 's' ? (NetworkClient &)_tls : _plain; }
+
+/** One question in plain HTTP. */
+HubShip::Trouble HubShip::ask(const std::string &url, const std::string *body, JsonDocument &answer) {
+  NetworkClient &client = clientFor(url);
+  HTTPClient http;
+  http.setReuse(false);
+  http.setUserAgent(HUBSHIP_NAME);
+  http.setConnectTimeout(PATIENCE);
+  http.setTimeout(PATIENCE);
+  if (!http.begin(client, url.c_str())) return NETWORK;
+  if (body) http.addHeader("Content-Type", "application/json");
+  const int status = body ? http.POST((uint8_t *)body->data(), body->size()) : http.GET();
+  if (status <= 0) {
+    char tls[80] = "";
+    if (url[4] == 's') _tls.lastError(tls, sizeof tls);
+    say("cannot reach HubShip (%s%s%s)", HTTPClient::errorToString(status).c_str(), *tls ? ": " : "", tls);
+    http.end();
+    client.stop();
+    return NETWORK;
   }
-  out[at++] = '"';
-  out[at] = 0;
-  return at;
-}
-
-// ---- what the device gathers ----
-HubShipSide::HubShipSide() {
-  _done[0] = 0;
-  memset((void *)&_own, 0, sizeof _own);
-  remember(_own);
-}
-
-HubShipDevice::HubShipDevice(Client &net) : _net(net) { _host[0] = _path[0] = 0; }
-
-// The store may hold what was in it before the sleep; or nothing yet; or something of another size (a new program).
-void HubShipSide::hold(HubShipStore *store, char (*names)[16], uint32_t *rows, uint16_t room, uint8_t series, bool wide) {
-  uint32_t magic = MAGIC ^ ((uint32_t)room << 8) ^ series ^ (wide ? 0x80000000u : 0);
-  _s = store; _names = names; _rows = rows; _room = room; _series = series; _long = wide;
-  if (_s->magic == magic) return;
-  memset((void *)_s, 0, sizeof *_s);
-  memset(names, 0, (size_t)series * 16);
-  _s->magic = magic;
-  _s->boot = (chance() & 0x7fffffff) | 1;
-  _s->first = 1;
-  _s->every = 60;
-  _sentRows = 0;
-}
-
-bool HubShipDevice::address(const char *address) {
-  const char *p;
-  if (!strncmp(address, "wss://", 6)) { _stays = true; _port = 443; p = address + 6; }
-  else if (!strncmp(address, "https://", 8)) { _stays = false; _port = 443; p = address + 8; }
-  else if (!strncmp(address, "ws://", 5)) { _stays = true; _port = 80; p = address + 5; }   // only a hub on your own desk
-  else if (!strncmp(address, "http://", 7)) { _stays = false; _port = 80; p = address + 7; } // answers without TLS
-  else { _problem = "the address starts with wss:// or https://"; return false; }
-  size_t n = strcspn(p, ":/");
-  if (!n || n >= sizeof _host) { _problem = "the address has no host"; return false; }
-  memcpy(_host, p, n);
-  _host[n] = 0;
-  p += n;
-  if (*p == ':') { _port = (uint16_t)strtoul(p + 1, nullptr, 10); p += strcspn(p, "/"); }
-  if (*p != '/' || strlen(p) >= sizeof _path) { _problem = "the address has no key"; return false; }
-  strcpy(_path, p);
-  _problem = "";
-  return true;
-}
-
-bool HubShipDevice::begin(const char *to) {
-  _nextTry = millis();
-  return address(to);
-}
-
-bool HubShipSide::onCommand(const char *name, HubShipCommand fn) {
-  if (_known >= HUBSHIP_COMMANDS) return false;
-  _handlers[_known].name = name; // kept by pointer: give it a name that lasts (a literal)
-  _handlers[_known++].fn = fn;
-  return true;
-}
-
-bool HubShipDevice::onFile(const char *key, HubShipFile fn) {
-  if (_files >= HUBSHIP_FILES) return false;
-  _file[_files].key = key;
-  _file[_files].fn = fn;
-  _file[_files].id[0] = 0;
-  _file[_files++].open = false;
-  return true;
-}
-
-const char *HubShipDevice::file(const char *key) const {
-  for (uint8_t i = 0; i < _files; i++) if (!strcmp(_file[i].key, key)) return _file[i].id;
-  return "";
-}
-
-bool HubShipSide::stateJson(const char *key, const char *json) {
-  if (!*key || strlen(key) >= sizeof _state[0].key || strlen(json) >= sizeof _state[0].value) return false;
-  uint8_t i = 0;
-  while (i < _states && strcmp(_state[i].key, key)) i++;
-  if (i == _states) {
-    if (_states >= HUBSHIP_STATE) return false;
-    strcpy(_state[_states].key, key);
-    _state[_states].value[0] = 0;
-    _state[_states++].told = false;
+  const String text = http.getString();
+  http.end();
+  client.stop();
+  const bool json = !deserializeJson(answer, text) && answer.is<JsonObject>();
+  if (status == 200 && json) return NONE;
+  // Cloudflare may answer before HubShip is asked, and then not in JSON. Neither of these gets better in a minute.
+  if (!json && (status == 429 || status == 403)) {
+    say(status == 429 ? "what is free for today is used up (Cloudflare 1027)" : "Cloudflare did not let this board in (1010)");
+    return AN_HOUR;
   }
-  if (strcmp(_state[i].value, json)) { strcpy(_state[i].value, json); _state[i].told = _state[i].sent = false; _touched = true; }
-  return true;
-}
-bool HubShipSide::state(const char *key, const char *text) {
-  char v[sizeof _state[0].value];
-  return HubShipJson::quote(text, v, sizeof v) && stateJson(key, v);
-}
-bool HubShipSide::state(const char *key, double number) {
-  char v[32];
-  if (isfinite(number)) snprintf(v, sizeof v, "%.10g", number); else strcpy(v, "null");
-  return stateJson(key, v);
-}
-bool HubShipSide::state(const char *key, long number) {
-  char v[24];
-  snprintf(v, sizeof v, "%ld", number);
-  return stateJson(key, v);
-}
-
-double HubShipSide::valueAt(const uint32_t *row, uint8_t k) const {
-  if (!_long) return asFloat(row[1 + k]);
-  double v;
-  memcpy(&v, row + 1 + 2 * k, sizeof v);
-  return v;
-}
-void HubShipSide::setAt(uint32_t *row, uint8_t k, double value) {
-  if (_long) memcpy(row + 1 + 2 * k, &value, sizeof value); else row[1 + k] = asBits((float)value);
-}
-
-bool HubShipSide::measured(const char *name, double value) {
-  if (!*name || strlen(name) >= sizeof _names[0] || !isfinite(value)) return false;
-  uint8_t i = 0;
-  while (i < _series && _names[i][0] && strcmp(_names[i], name)) i++;
-  if (i == _series) return false; // more names than there is room for
-  if (!_names[i][0]) strcpy(_names[i], name);
-  uint32_t now = tenths();
-  // Together with what was measured a moment ago, unless that has been sent already.
-  uint32_t last = _s->first + _s->count - 1, *row = _s->count && last > _s->heard ? rowAt(last) : nullptr;
-  if (!row || last <= _sentRows || now - row[0] >= 10 || !isnan(valueAt(row, i))) {
-    if (_s->count == _room) { _s->head = (_s->head + 1) % _room; _s->first++; _s->count--; _s->lost++; } // the oldest goes
-    row = rowAt(_s->first + _s->count++);
-    row[0] = now;
-    for (uint8_t k = 0; k < _series; k++) setAt(row, k, NAN);
+  if (status == 404) {
+    say(body ? "the connection URL was refused (404)" : "the own URL was refused (404)");
+    return REFUSED;
   }
-  setAt(row, i, value);
-  return true;
+  say("HubShip answered %d", status);
+  return NETWORK;
 }
 
-bool HubShipSide::event(const char *type, const char *dataJson) {
-  auto &e = _s->event[0];
-  if (!*type || strlen(type) >= sizeof e.type || strpbrk(type, "\"\\") || (dataJson && strlen(dataJson) >= sizeof e.data)) return false;
-  if (_s->events == HUBSHIP_EVENTS) { memmove(&_s->event[0], &_s->event[1], sizeof e * (HUBSHIP_EVENTS - 1)); _s->events--; if (_sentEvents) _sentEvents--; } // the oldest goes
-  auto &n = _s->event[_s->events++];
-  n.id = ++_s->nextEvent;
-  n.at = tenths();
-  strcpy(n.type, type);
-  strcpy(n.data, dataJson ? dataJson : "");
-  return true;
-}
-
-// Its part of a message, up to room. What does not fit waits for the next message. Nothing is let go of here: take()
-// does that, when the answer to this message has come. half: the values leave room for others.
-void HubShipSide::tell(char *out, size_t room, size_t &at, uint32_t msg, bool stays, bool half) {
-  uint32_t now = tenths();
-  _msg = msg;
-  _left = _more = false;
-  _sentEvents = 0;
-  _sentDone = 0;
-  room--; // the bracket at the end
-  if (_name && !_s->spoke) { // nobody has said yes to it so far: only that it is there
-    for (uint8_t i = 0; i < _states; i++) _state[i].sent = false;
-    _left = true;
-    return put(out, room + 1, at, "{\"msg\":%lu}", (unsigned long)msg);
+HubShip::Trouble HubShip::connect() {
+  JsonDocument m, answer;
+  std::string body;
+  m["id"] = _id;
+  m["model"] = _model;
+  if (!_version.empty()) m["version"] = _version;
+  serializeJson(m, body);
+  const Trouble why = ask(_url, &body, answer);
+  if (why != NONE) return why;
+  const char *url = answer["url"];
+  if (!url || strncmp(url, "http", 4)) { say("what answered is not HubShip"); return NETWORK; }
+  _own = url;
+  _ownSince = now();
+  Preferences kept; // where it survives a power cut
+  if (kept.begin("hubship")) {
+    kept.putString("for", (std::to_string(seen.whose) + _model + "\n" + _version).c_str());
+    kept.putString("url", url);
+    kept.end();
   }
-  put(out, room, at, "{\"msg\":%lu,\"boot\":%lu", (unsigned long)msg, (unsigned long)_s->boot);
-  bool any = false;
-  for (uint8_t i = 0; i < _states; i++) {
-    auto &s = _state[i];
-    s.sent = !s.told && at + strlen(s.key) + strlen(s.value) + 16 <= room;
-    if (!s.told && !s.sent) _left = true;
-    if (!s.sent) continue;
-    put(out, room, at, "%s\"%s\":%s", any ? "," : ",\"state\":{", s.key, s.value);
+  say("connected, and received a URL of its own");
+  take(answer.as<JsonObjectConst>());
+  return NONE;
+}
+
+// ---- the line: a WebSocket, as much of it as is needed here ----
+bool HubShip::openLine() {
+  const bool secure = _own[4] == 's';
+  const size_t from = secure ? 8 : 7, slash = _own.find('/', from);
+  if (slash == std::string::npos) return false;
+  const std::string where = _own.substr(from, slash - from), path = _own.substr(slash);
+  const size_t colon = where.rfind(':');
+  const std::string host = where.substr(0, colon);
+  const uint16_t port = colon == std::string::npos ? (secure ? 443 : 80) : atoi(where.c_str() + colon + 1);
+  _line = &clientFor(_own);
+  _in.clear();
+  _text.clear();
+  if (!_line->connect(host.c_str(), port, PATIENCE)) return false;
+  _line->setNoDelay(true);
+  uint8_t raw[16];
+  char key[32];
+  size_t n = 0;
+  esp_fill_random(raw, sizeof raw);
+  mbedtls_base64_encode((unsigned char *)key, sizeof key, &n, raw, sizeof raw);
+  key[n] = 0;
+  const std::string head = "GET " + path + " HTTP/1.1\r\nHost: " + where + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nUser-Agent: " HUBSHIP_NAME "\r\nSec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\n\r\n";
+  if (_line->write((const uint8_t *)head.data(), head.size()) != head.size()) return false;
+  for (const int64_t until = now() + PATIENCE / _hurry; now() < until;) {
+    bool any = false;
+    if (!readLine(any)) return false;
+    const size_t end = _in.find("\r\n\r\n");
+    if (end != std::string::npos) {
+      const bool ok = !_in.compare(0, 12, "HTTP/1.1 101");
+      _in.erase(0, end + 4);
+      return ok;
+    }
+    if (!any) delay(5);
+  }
+  return false;
+}
+bool HubShip::readLine(bool &any) { // false: it is gone
+  uint8_t part[512];
+  for (int room = 16; room-- && _line->available() > 0;) {
+    const int n = _line->read(part, sizeof part);
+    if (n <= 0) break;
+    _in.append((const char *)part, n);
     any = true;
   }
-  if (any) put(out, room, at, "}");
-  for (; _sentEvents < _s->events; _sentEvents++) {
-    auto &e = _s->event[_sentEvents];
-    if (at + strlen(e.type) + strlen(e.data) + 72 > room) { _left = true; break; }
-    put(out, room, at, "%s{\"id\":%lu,\"type\":\"%s\",\"ago\":%.1f", _sentEvents ? "," : ",\"events\":[", (unsigned long)e.id, e.type, (now - e.at) / 10.0);
-    if (e.data[0]) put(out, room, at, ",\"data\":%s", e.data);
-    put(out, room, at, "}");
-  }
-  if (_sentEvents) put(out, room, at, "]");
-  if (_done[0]) {
-    if (at + strlen(_done) + 10 <= room) { _sentDone = strlen(_done); put(out, room, at, ",\"done\":[%s]", _done); } else _left = true;
-  }
-  // Values: from the first one the hub has not heard, as many as fit into what is left.
-  uint32_t from = _s->heard + 1 > _s->first ? _s->heard + 1 : _s->first, n = _s->first + _s->count - from;
-  uint8_t used = 0;
-  while (used < _series && _names[used][0]) used++;
-  size_t head = 140 + 24 * used, one = 12 + (_long ? 20 : 14) * used, space = half ? (room - at) / 2 : room - at;
-  if (space < head + one) space = room - at;
-  uint32_t most = space > head ? (space - head) / one : 0;
-  if (n && !most && head + one + 64 < HUBSHIP_BUFFER) _left = true;
-  if (n > most) n = most;
-  if (n) {
-    put(out, room, at, ",\"n\":%lu,\"have\":%lu", (unsigned long)from, (unsigned long)_s->first);
-    if (!stays && _s->spoke) put(out, room, at, ",\"spoke\":%.1f", (now - _s->spoke) / 10.0); // a clock that runs slow in sleep is set right by this
-    if (_s->count >= _room - _room / 4) put(out, room, at, ",\"full\":true");
-    for (uint32_t i = 0; i < n; i++) put(out, room, at, "%s%.1f", i ? "," : ",\"rows\":{\"ago\":[", (now - rowAt(from + i)[0]) / 10.0);
-    for (uint8_t k = 0; k < used; k++) {
-      put(out, room, at, "],\"%s\":[", _names[k]);
-      for (uint32_t i = 0; i < n; i++) {
-        double v = valueAt(rowAt(from + i), k);
-        if (isnan(v)) put(out, room, at, "%snull", i ? "," : ""); else put(out, room, at, _long ? "%s%.12g" : "%s%.7g", i ? "," : "", v);
+  return any || _line->connected();
+}
+bool HubShip::frame(uint8_t kind, const std::string &data) {
+  std::string out;
+  const size_t n = data.size();
+  uint8_t mask[4];
+  esp_fill_random(mask, 4);
+  out.reserve(n + 14);
+  out += (char)(0x80 | kind);
+  if (n < 126) out += (char)(0x80 | n);
+  else if (n < 65536) { out += (char)0xFE; out += (char)(n >> 8); out += (char)n; }
+  else { out += (char)0xFF; out.append(4, '\0'); for (int s = 24; s >= 0; s -= 8) out += (char)(n >> s); }
+  out.append((const char *)mask, 4);
+  for (size_t i = 0; i < n; i++) out += (char)(data[i] ^ mask[i & 3]);
+  return _line->write((const uint8_t *)out.data(), out.size()) == out.size();
+}
+
+/** Opens the line, and comes back when it is gone. True if HubShip spoke on it. */
+bool HubShip::line(Trouble &why) {
+  bool served = false, good = openLine();
+  const int64_t began = now(), patience = PATIENCE / _hurry, quiet = QUIET / _hurry;
+  int64_t heard = began, asked = 0;
+  const char *end = "it was closed";
+  while (good) {
+    bool any = false;
+    if (!readLine(any)) break;
+    while (_in.size() >= 2) { // whole frames
+      const uint8_t *b = (const uint8_t *)_in.data();
+      size_t size = b[1] & 127, at = 2;
+      if (size == 126) { at = 4; if (_in.size() < at) break; size = b[2] << 8 | b[3]; }
+      else if (size == 127) { at = 10; if (_in.size() < at) break; size = (size_t)b[6] << 24 | b[7] << 16 | b[8] << 8 | b[9]; }
+      if (_in.size() < at + size) break;
+      const uint8_t kind = b[0] & 15;
+      const bool last = b[0] & 128;
+      if (kind == 8) { good = false; break; }
+      if (kind == 9) frame(10, _in.substr(at, size));
+      if (kind < 3) _text.append(_in, at, size);
+      _in.erase(0, at + size);
+      if (kind >= 3 || !last) continue;
+      heard = now();
+      asked = 0;
+      JsonDocument m;
+      const bool json = !deserializeJson(m, _text) && m.is<JsonObject>(); // "pong" is not
+      _text.clear();
+      if (!json) continue;
+      LOCK;
+      take(m.as<JsonObjectConst>());
+      if (!served) {
+        served = true;
+        _reported.clear();
+        say("the line is open");
+        keepProgram();
+        _ready = true;
       }
+      if (_flying && m["n"] == _n && !answered(m.as<JsonObjectConst>())) { good = false; break; }
     }
-    put(out, room, at, "]}");
-    _sentRows = from + n - 1;
-  }
-  put(out, room + 1, at, "}");
-}
-
-/** A new line, or a hub that may have forgotten: say all of the State once more. */
-void HubShipSide::again() { for (uint8_t i = 0; i < _states; i++) _state[i].told = false; }
-void HubShipDevice::again() {
-  HubShipSide::again();
-  for (HubShipSide *s = _first; s; s = s->_next) s->again();
-  _due = 0;
-}
-
-bool HubShipDevice::behind(const char *name, HubShipSide &side) {
-  if (!*name || strlen(name) > 40 || _sides >= 50 || side._name || &side == this) return false;
-  for (const char *p = name; *p; p++) if (*p == '"' || *p == '\\' || (uint8_t)*p < 0x20) return false;
-  HubShipSide **end = &_first;
-  for (; *end; end = &(*end)->_next) if (!strcmp((*end)->_name, name)) return false;
-  side._name = name; // kept by pointer, like the side itself
-  side._next = nullptr;
-  *end = &side;
-  if (!_turn) _turn = _first;
-  _sides++;
-  return true;
-}
-
-void HubShipDevice::measure() {
-  if (_onMeasure) _onMeasure();
-  for (HubShipSide *s = _first; s; s = s->_next) if (s->_onMeasure) s->_onMeasure();
-  _due = _sides;
-}
-
-// What goes out next: this device, and as many of those behind it as fit. The others follow at once, in the next
-// messages. It is written after the first 16 bytes of _tx, which are left free for the WebSocket's own header.
-size_t HubShipDevice::compose() {
-  char *out = _tx + 16;
-  size_t room = HUBSHIP_BUFFER - 1, at = 0;
-  bool wants = false;
-  for (uint8_t i = 0; i < _files; i++) if (_stays && !_parts && _file[i].open) wants = true;
-  tell(out, room - (wants ? 120 : 0), at, _msg + 1, _stays, _sides > 0);
-  at--; // the bracket: there may be more
-  for (uint8_t i = 0; wants && !_parts && i < _files; i++) { // more of a file: as large as one message may be
-    if (!_file[i].open) continue;
-    _parts = PARTS;
-    put(out, room, at, ",\"want\":{\"file\":\"%s\",\"from\":%lu,\"size\":%u,\"parts\":%u}", _file[i].id, (unsigned long)_file[i].at, (unsigned)((HUBSHIP_BUFFER - 128) / 4 * 3), PARTS);
-  }
-  if (!_due) _due = _sides;
-  _inside = 0;
-  while (_due && _inside < _most && at + strlen(_turn->_name) + 80 < room) {
-    put(out, room, at, "%s\"%s\":", _inside ? "," : ",\"from\":{", _turn->_name);
-    _turn->tell(out, room - 2, at, _msg, _stays, _due > 1);
-    _turn = _turn->_next ? _turn->_next : _first;
-    _due--;
-    _inside++;
-  }
-  put(out, room, at, _inside ? "}}" : "}");
-  return at;
-}
-
-// The answer was larger than HUBSHIP_BUFFER: ask for fewer of those behind this one at a time.
-bool HubShipDevice::fewer() {
-  if (_inside < 2) return false;
-  _most = _inside / 2;
-  _due = _sides;
-  _problem = "";
-  return true;
-}
-
-// ---- what comes back, by either road ----
-void HubShipSide::told(const char *json, const char *key, HubShipTold fn) {
-  char *v = (char *)HubShipJson::find(json, key);
-  if (!v || *v != '{' || !fn) return;
-  char *end = (char *)HubShipJson::skip(v), kept = *end;
-  *end = 0; // the callback gets a string of its own, for a moment
-  fn(v);
-  *end = kept;
-}
-
-// Returns true if something should be sent at once: a Command was carried out, or there is more than one message holds.
-bool HubShipSide::take(char *json) {
-  bool more = false;
-  uint32_t msg = (uint32_t)HubShipJson::number(json, "msg", 0);
-  if (msg && msg == _msg) {
-    for (uint8_t i = 0; i < _states; i++) if (_state[i].sent) { _state[i].told = true; _state[i].sent = false; }
-    if (_sentEvents) { _s->events -= _sentEvents; memmove(&_s->event[0], &_s->event[_sentEvents], sizeof _s->event[0] * _s->events); }
-    size_t left = strlen(_done);
-    if (_sentDone) memmove(_done, _done + _sentDone + (left > _sentDone ? 1 : 0), left - _sentDone + (left > _sentDone ? 0 : 1));
-    _sentEvents = 0;
-    _sentDone = 0;
-    _s->spoke = tenths();
-    more = _s->events || _done[0] || _left;
-  }
-  if (HubShipJson::find(json, "ack")) { // the hub's word counts, also when it goes back: then it has forgotten what it only heard
-    uint32_t heard = (uint32_t)HubShipJson::number(json, "ack"), kept = (uint32_t)HubShipJson::number(json, "kept");
-    _s->heard = heard;
-    for (; _s->count && _s->first <= kept; _s->first++, _s->count--) _s->head = (_s->head + 1) % _room;
-    if (_s->first + _s->count - 1 > heard && _s->count) more = true;
-  }
-  double time = HubShipJson::number(json, "time", 0), every = HubShipJson::number(json, "every", 0);
-  if (time > 0) _hub = (int64_t)time - (int64_t)(tenths() / 10);
-  if (every >= 1) _s->every = (uint32_t)every;
-  // A device that has just made itself what was asked for says so at once: whoever asked is waiting to see it. Only
-  // when something else is asked for than before: the same thing heard again (every visit brings it) hurries nothing.
-  const char *want = HubShipJson::find(json, "desired");
-  if (want && *want == '{') {
-    uint32_t h = 2166136261u;
-    for (const char *p = want, *end = HubShipJson::skip(want); p < end; p++) h = (h ^ (uint8_t)*p) * 16777619u;
-    _touched = false;
-    told(json, "desired", _onDesired);
-    if (h != _s->wanted && _touched) more = true;
-    _s->wanted = h;
-  }
-  told(json, "show", _onShow);
-  const char *list = HubShipJson::find(json, "commands");
-  for (int i = 0; const char *c = HubShipJson::item(list, i); i++) {
-    uint32_t id = (uint32_t)HubShipJson::number(c, "id", 0);
-    if (id && run(id, c)) more = true;
-  }
-  return more;
-}
-
-bool HubShipDevice::take(char *json) {
-  if (HubShipJson::number(json, "msg", 0) > 0) _awaiting = false;
-  files(HubShipJson::find(json, "desired"));
-  bool more = HubShipSide::take(json);
-  const char *from = HubShipJson::find(json, "from");
-  for (HubShipSide *s = from ? _first : nullptr; s; s = s->_next) {
-    char *one = (char *)HubShipJson::find(from, s->_name);
-    s->_hub = _hub; // the time is said once, for all
-    if (one && s->take(one)) s->_more = true;
-  }
-  if (_inside && _due) more = true; // the others are waiting for their turn
-  for (HubShipSide *s = _first; s && !_due; s = s->_next) if (s->_more) more = true;
-  part(HubShipJson::find(json, "part"));
-  for (uint8_t i = 0; _stays && !_parts && i < _files; i++) if (_file[i].open) more = true;
-  return more;
-}
-
-bool HubShipSide::settled() const {
-  if (_s->events || _done[0] || (_s->count && _s->first + _s->count - 1 > _s->heard)) return false;
-  for (uint8_t i = 0; i < _states; i++) if (!_state[i].told) return false;
-  return true;
-}
-bool HubShipDevice::settled() const {
-  for (HubShipSide *s = _first; s; s = s->_next) if (s->_s->spoke && !s->settled()) return false; // not the ones nobody said yes to
-  return !_awaiting && HubShipSide::settled();
-}
-
-// ---- files ----
-// What it should have, against what it says it has.
-void HubShipDevice::files(const char *desired) {
-  if (!desired) return;
-  for (uint8_t i = 0; i < _files; i++) {
-    char id[34], have[34] = "";
-    if (!HubShipJson::text(desired, _file[i].key, id, sizeof id) || id[0] != 'x' || strlen(id) != 33) id[0] = 0;
-    if (!strcmp(id, _file[i].id)) continue; // told before: under way, there, or not taken
-    strcpy(_file[i].id, id);
-    for (uint8_t k = 0; k < _states; k++) if (!strcmp(_state[k].key, _file[i].key)) HubShipJson::textAt(_state[k].value, have, sizeof have);
-    _file[i].at = 0;
-    _file[i].open = id[0] && strcmp(id, have);
-  }
-}
-
-// Hands a part on. Returns true if there is more to come.
-bool HubShipDevice::hand(uint8_t i, const uint8_t *data, size_t size, uint32_t of) {
-  auto &f = _file[i];
-  HubShipPart p = {f.id, data, size, f.at, of};
-  f.at += size;
-  if (!f.fn(p)) f.open = false;
-  else if (p.last()) { f.open = false; _soon = state(f.key, f.id); }
-  return f.open;
-}
-
-// {"file":"x…","from":0,"of":100000,"data":"<base64>"}, over the open line. It is read where it lies.
-void HubShipDevice::part(const char *json) {
-  if (!json) return;
-  char id[34];
-  bool gone = HubShipJson::boolean(json, "gone");
-  uint32_t from = (uint32_t)HubShipJson::number(json, "from"), of = (uint32_t)HubShipJson::number(json, "of");
-  uint8_t *data = (uint8_t *)HubShipJson::find(json, "data"), *to = data;
-  size_t size = data && *data == '"' ? strcspn((const char *)data + 1, "=\"") * 3 / 4 : 0;
-  if (_parts) _parts--;
-  if (gone || from + size >= of) _parts = 0; // the last one of this question
-  if (!HubShipJson::text(json, "file", id, sizeof id)) return;
-  for (uint8_t i = 0; i < _files; i++) {
-    auto &f = _file[i];
-    if (!f.open || strcmp(f.id, id)) continue;
-    if (gone) { f.open = false; _problem = "the file is gone"; continue; }
-    if (!size || from != f.at) continue;
-    uint32_t v = 0;
-    size_t n = 0;
-    for (const uint8_t *c = data + 1; to < data + size; c++) {
-      v = v << 6 | (*c >= 'a' ? *c - 'a' + 26 : *c >= 'A' ? *c - 'A' : *c >= '0' ? *c - '0' + 52 : *c == '+' ? 62 : 63);
-      if (++n % 4 != 1) *to++ = (uint8_t)(v >> (6 - 2 * ((n - 1) % 4)));
+    if (!good) break;
+    // A line can be dead without a word. After a while of silence, ask. Whatever is not answered in time: it is dead.
+    const int64_t t = now();
+    if ((!served && t - began > patience) || (_flying && t - _flyingAt > patience) || (asked && t - asked > patience)) { end = "no answer"; break; }
+    if (served && !asked && t - heard > quiet) { asked = t; if (!frame(1, "ping")) break; }
+    if (served && !_flying) {
+      const std::string m = compose();
+      if (!m.empty() && !frame(1, m)) break;
     }
-    hand(i, data, size, of);
-    return; // what lay there has been written over
+    if (served && !_newUrl.empty() && !_flying && (!_newNext || t >= _newNext)) { end = "to fetch a program"; _newNext = 0; break; }
+    if (!Network.isOnline()) { end = "no network"; break; }
+    if (!any) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
   }
-}
-
-bool HubShipSide::run(uint32_t id, const char *command) {
-  // The same Command may arrive twice (the line dropped before the answer got through): act once, answer again.
-  for (uint8_t i = 0; i < HUBSHIP_SEEN; i++)
-    if (_s->seen[i] == id) { done(id, nullptr); return true; }
-  _s->seen[_s->seenAt++ % HUBSHIP_SEEN] = id;
-  double expires = HubShipJson::number(command, "expires", 0);
-  if (_hub && expires > 0 && expires < (double)(_hub + tenths() / 10)) return false; // too late to mean anything
-  char name[44];
-  if (!HubShipJson::text(command, "name", name, sizeof name)) name[0] = 0;
-  const char *result = "no such command";
-  for (uint8_t i = 0; i < _known; i++) {
-    if (strcmp(_handlers[i].name, name)) continue;
-    char *args = (char *)HubShipJson::find(command, "args");
-    if (!args) { result = _handlers[i].fn("null"); break; }
-    char *end = (char *)HubShipJson::skip(args), kept = *end;
-    *end = 0;
-    result = _handlers[i].fn(args);
-    *end = kept;
-    break;
+  {
+    LOCK;
+    _ready = _flying = false;
+    _sentRecords = 0;
   }
-  done(id, result);
-  return true;
+  _line->stop();
+  _in.clear();
+  _in.shrink_to_fit();
+  if (served) say("the line dropped: %s", end);
+  else { // a line that does not open does not say why: this does
+    JsonDocument answer;
+    why = ask(_own, nullptr, answer);
+    if (why == NONE) take(answer.as<JsonObjectConst>());
+  }
+  return served;
 }
 
-void HubShipSide::done(uint32_t id, const char *result) {
-  char one[160], q[120];
-  if (result && HubShipJson::quote(result, q, sizeof q)) snprintf(one, sizeof one, "{\"id\":%lu,\"result\":%s}", (unsigned long)id, q);
-  else snprintf(one, sizeof one, "{\"id\":%lu}", (unsigned long)id);
-  size_t have = strlen(_done), n = strlen(one);
-  if (have + n + 2 > sizeof _done) return; // no room now: the hub sends the Command again, and it is answered then
-  if (have) _done[have++] = ',';
-  strcpy(_done + have, one);
-}
-
-// ---- reading from the line ----
-bool HubShipDevice::readBytes(uint8_t *to, size_t n, uint32_t ms) {
-  uint32_t from = millis();
-  size_t got = 0;
-  while (got < n) {
-    if (_net.available() > 0) {
-      int r = to ? _net.read(to + got, n - got) : _net.read((uint8_t *)_tx, n - got < 16 ? n - got : 16); // to == nullptr: thrown away
-      if (r > 0) { got += r; continue; }
+// ---- what goes out ----
+/** The next message; empty if all has been said. */
+std::string HubShip::compose() {
+  LOCK;
+  if (!pending()) return "";
+  std::string out = "{\"n\":" + std::to_string(++_n);
+  _sentDone = _done.size();
+  _sentChange.clear();
+  _sentState = !_report.empty() && _report != _reported;
+  _sentRecords = 0;
+  if (_sentDone) {
+    out += ",\"done\":[";
+    for (size_t i = 0; i < _sentDone; i++) out += std::string(i ? "," : "") + "{\"id\":" + std::to_string(_done[i].id) + ",\"ok\":" + (_done[i].ok ? "true}" : "false}");
+    out += "]";
+  }
+  if (_change.size()) {
+    serializeJson(_change, _sentChange);
+    out += ",\"change\":" + _sentChange;
+  }
+  if (_sentState) {
+    _reported = _report; // taken back if the line drops: a new line begins with nothing reported
+    out += ",\"state\":" + _report;
+  }
+  if (!_sentDone && _sentChange.empty() && !_sentState) {
+    const std::string channel = _records.front().channel;
+    int64_t *last = nullptr;
+    for (auto &s : _stamped) if (s.first == channel) last = &s.second;
+    if (!last) { _stamped.push_back({channel, 0}); last = &_stamped.back().second; }
+    out += ",\"channel\":" + quoted(channel) + ",\"records\":[";
+    const size_t start = out.size();
+    for (auto &r : _records) {
+      if (r.channel != channel) continue;
+      if (_sentRecords && out.size() - start + r.data.size() > AT_ONCE) break;
+      // A record gets its time once, and keeps it: sent a second time, it is still the same record.
+      if (!r.time) r.time = *last = std::max(r.at + _ahead, *last + 1);
+      out += (_sentRecords++ ? ",{\"time\":\"" : "{\"time\":\"") + iso(r.time) + "\",\"data\":" + r.data + "}";
     }
-    if (!_net.connected() && _net.available() <= 0) return false;
-    if (millis() - from > ms) return false;
-    delay(1);
+    out += "]";
+  }
+  _flying = true;
+  _flyingAt = now();
+  return out + "}";
+}
+
+bool HubShip::answered(JsonObjectConst m) { // false: it is held, and goes out on the next line
+  _flying = false;
+  const int status = m["status"] | 200;
+  if (status >= 500 || status == 429) { say("HubShip answered %d", status); return false; }
+  if (status != 200) { say("HubShip did not take it: %s", m["error"] | "no reason given"); _dropped += _sentRecords; }
+  _done.erase(_done.begin(), _done.begin() + _sentDone);
+  if (!_sentChange.empty()) { // what was changed once more in the meantime is still to be said
+    JsonDocument sent;
+    deserializeJson(sent, _sentChange);
+    for (JsonPairConst kv : sent.as<JsonObjectConst>()) if (_change[kv.key()] == kv.value()) _change.remove(kv.key());
+  }
+  if (_sentRecords) {
+    const std::string channel = _records.front().channel;
+    for (auto r = _records.begin(); r != _records.end() && _sentRecords;) if (r->channel == channel) { r = _records.erase(r); _sentRecords--; } else ++r;
   }
   return true;
 }
 
-bool HubShipDevice::readLine(char *to, size_t size, uint32_t ms) {
-  size_t at = 0;
-  uint8_t c;
-  for (;;) {
-    if (!readBytes(&c, 1, ms)) return false;
-    if (c == '\n') break;
-    if (c != '\r' && at + 1 < size) to[at++] = c; // a line longer than the room is cut, not refused
+// ---- what comes in ----
+/** What was changed here and is still on its way will be the later one: it counts. */
+void HubShip::over(JsonDocument &settings) {
+  for (JsonPairConst kv : _change.as<JsonObjectConst>()) if (kv.value().isNull()) settings.remove(kv.key()); else settings[kv.key()] = kv.value();
+}
+
+void HubShip::take(JsonObjectConst m) {
+  LOCK;
+  if (const int64_t t = when(m["time"])) { _ahead = t - now(); _clock = true; }
+  if (m["settings"].is<JsonObjectConst>()) {
+    JsonDocument all;
+    all.set(m["settings"]);
+    over(all);
+    _settings.clear();
+    serializeJson(all, _settings);
+    _fresh = !_had || _settings != _given;
   }
-  to[at] = 0;
-  return true;
-}
-
-// n more bytes of an answer, after what _rx already holds. What does not fit is read and thrown away.
-bool HubShipDevice::readInto(size_t n) {
-  if (!_skipping && _have + n < HUBSHIP_BUFFER) {
-    if (!readBytes((uint8_t *)_rx + _have, n, 10000)) return false;
-    _have += n;
-    return true;
-  }
-  _skipping = true;
-  return readBytes(nullptr, n, 10000);
-}
-
-// ---- connected: a WebSocket, as little of it as a device needs ----
-// One frame out. The payload is already at _tx + 16; a client must mask what it sends.
-bool HubShipDevice::frame(uint8_t opcode, size_t len) {
-  uint8_t *body = (uint8_t *)_tx + 16, mask[4];
-  for (uint8_t i = 0; i < 4; i++) mask[i] = (uint8_t)random(256);
-  for (size_t i = 0; i < len; i++) body[i] ^= mask[i & 3];
-  uint8_t *head = body - (len < 126 ? 6 : 8);
-  head[0] = 0x80 | opcode;
-  if (len < 126) { head[1] = 0x80 | (uint8_t)len; memcpy(head + 2, mask, 4); }
-  else { head[1] = 0x80 | 126; head[2] = (uint8_t)(len >> 8); head[3] = (uint8_t)len; memcpy(head + 4, mask, 4); }
-  size_t total = (size_t)(body - head) + len;
-  return _net.write(head, total) == total;
-}
-
-void HubShipDevice::readFrame() {
-  uint8_t h[8], mask[4] = {0, 0, 0, 0};
-  if (!readBytes(h, 2, 3000)) return drop(1006);
-  bool fin = h[0] & 0x80, masked = h[1] & 0x80;
-  uint8_t op = h[0] & 0x0F;
-  uint32_t len = h[1] & 0x7F;
-  if (len == 126) {
-    if (!readBytes(h, 2, 3000)) return drop(1006);
-    len = ((uint32_t)h[0] << 8) | h[1];
-  } else if (len == 127) {
-    if (!readBytes(h, 8, 3000)) return drop(1006);
-    if (h[0] | h[1] | h[2] | h[3]) return drop(1009);
-    len = ((uint32_t)h[4] << 24) | ((uint32_t)h[5] << 16) | ((uint32_t)h[6] << 8) | h[7];
-  }
-  if (masked && !readBytes(mask, 4, 3000)) return drop(1006);
-
-  if (op >= 8) { // ping, pong, close: short by rule
-    uint8_t c[125];
-    if (len > 125 || !readBytes(c, len, 3000)) return drop(1002);
-    for (uint32_t i = 0; i < len; i++) c[i] ^= mask[i & 3];
-    if (op == 9) { memcpy(_tx + 16, c, len); if (!frame(0xA, len)) drop(1006); }
-    else if (op == 8) drop(len >= 2 ? (uint16_t)((c[0] << 8) | c[1]) : 1005);
-    return;
-  }
-  if (op != 0) { _have = 0; _skipping = false; } // a new message; op 0 carries on the one before
-  size_t from = _have;
-  if (!readInto(len)) return drop(1006);
-  if (!_skipping)
-    for (uint32_t i = 0; i < len; i++) _rx[from + i] ^= mask[i & 3];
-  if (!fin) return;
-  if (_skipping) {
-    if (_awaiting && fewer()) { _awaiting = false; _soon = true; }
-    else _problem = "a message was larger than HUBSHIP_BUFFER";
-  }
-  else {
-    _rx[_have] = 0;
-    if (take(_rx)) _soon = true;
-  }
-  _have = 0;
-  _skipping = false;
-}
-
-// Cloudflare itself may answer before the hub is asked, and not in the hub's words. 429 with no time to wait in it: the
-// free requests of the day are used up (its error 1027; they come back at 00:00 UTC). 403: it did not let the client
-// in (1010). Neither gets better in a minute.
-static const char *before(int status) {
-  return status == 429 ? "the free requests of the day are used up (Cloudflare 1027)" : status == 403 ? "Cloudflare did not let this client in (1010)" : nullptr;
-}
-
-void HubShipDevice::connect() {
-  static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  char key[25], line[160];
-  uint8_t raw[18] = {0};
-  for (uint8_t i = 0; i < 16; i++) raw[i] = (uint8_t)random(256);
-  for (uint8_t i = 0, o = 0; i < 18; i += 3) {
-    uint32_t v = ((uint32_t)raw[i] << 16) | ((uint32_t)raw[i + 1] << 8) | raw[i + 2];
-    key[o++] = b64[v >> 18]; key[o++] = b64[(v >> 12) & 63]; key[o++] = b64[(v >> 6) & 63]; key[o++] = b64[v & 63];
-  }
-  key[22] = key[23] = '=';
-  key[24] = 0;
-
-  _have = 0;
-  _skipping = false;
-  _parts = 0;
-  if (!_net.connect(_host, _port)) { _problem = "no connection (network, name, or certificate)"; return drop(0); }
-  int n = snprintf(_tx, sizeof _tx,
-                   "GET %s HTTP/1.1\r\nHost: %s:%u\r\nUser-Agent: " HUBSHIP_NAME "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                   "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n",
-                   _path, _host, (unsigned)_port, key);
-  if (_net.write((const uint8_t *)_tx, n) != (size_t)n || !readLine(line, sizeof line, 10000)) { _problem = "no answer"; return drop(0); }
-  // The hub is known by its certificate, so the answer's own proof (Sec-WebSocket-Accept) is not checked again.
-  int status = !strncmp(line, "HTTP/1.", 7) ? atoi(line + 9) : 0;
-  uint32_t later = 0;
-  while (readLine(line, sizeof line, 10000) && line[0])
-    if (!strncasecmp(line, "retry-after:", 12)) later = strtoul(line + 12, nullptr, 10);
-  if (status != 101) {
-    _problem = status == 404 ? "refused: is the key right?" : status == 503 ? "today's allowance is used up" : "refused";
-    drop((uint16_t)status);
-    if (later) _nextTry = millis() + later * 1000UL; // the hub said how long to stay away
-    else if (const char *why = before(status)) { // it was Cloudflare that answered, not the hub: an hour, not a minute
-      _problem = why;
-      _nextTry = millis() + 3600000UL;
-    }
-    return;
-  }
-  _open = true;
-  _back = 1;
-  _since = millis();
-  _problem = "";
-  again(); // the hub may have forgotten: say all of the State once more
-  beat();
-}
-
-void HubShipDevice::beat() {
-  _beatAt = millis();
-  measure();
-  say();
-}
-
-void HubShipDevice::say() {
-  size_t len = compose();
-  _sentAt = millis();
-  _awaiting = true;
-  _soon = false;
-  if (!frame(0x1, len)) drop(1006);
-}
-
-// The line is gone. Come back later each time, and never all devices at the same moment.
-void HubShipDevice::drop(uint16_t code) {
-  _net.stop();
-  _open = false;
-  _awaiting = false;
-  _code = code;
-  // 4000: the hub keeps one line for a key, the newest, and another came. If that is a second device with the same key,
-  // to come back at once would cut that one off in turn, and so on for ever: stay away a minute, and twice as long
-  // each time. A line that held for an hour before it was taken begins anew.
-  if (code == 4000) {
-    _taken = millis() - _since > 3600000UL || !_taken ? 60 : _taken * 2 > 3600 ? 3600 : _taken * 2;
-    _back = _taken;
-    _problem = "another device has the same key";
-  }
-  uint32_t ms = _back * 500UL + (uint32_t)random((long)(_back * 1000UL));
-  _back = _back * 2 > 300 ? 300 : _back * 2;
-  _nextTry = millis() + ms;
-}
-
-void HubShipDevice::loop() {
-  if (!_stays || !_host[0]) return;
-  if (!_open) {
-    if ((int32_t)(millis() - _nextTry) >= 0) connect();
-    return;
-  }
-  while (_open && _net.available() > 0) readFrame();
-  if (!_open) return;
-  if (!_net.connected()) return drop(1006);
-  // Every message is answered. If the answer does not come, the line is dead even if nobody said so.
-  if (_awaiting && millis() - _sentAt > 20000UL) { _problem = "no answer"; return drop(1006); }
-  if (millis() - _beatAt >= _s->every * 1000UL) beat();
-  else if (_soon) say();
-}
-
-// ---- now and then: one HTTP request, and the line is closed again ----
-// Returns the status (0 if there was no answer); the body is in _rx.
-int HubShipDevice::post(size_t len) { // the body is already at _tx + 16
-  char line[24];
-  _have = 0;
-  _skipping = false;
-  _rx[0] = 0;
-  if (!_net.connect(_host, _port)) { _problem = "no connection (network, name, or certificate)"; return 0; }
-  int n = snprintf(_rx, sizeof _rx,
-                   "POST %s HTTP/1.1\r\nHost: %s:%u\r\nUser-Agent: " HUBSHIP_NAME "\r\nContent-Type: application/json\r\nContent-Length: %u\r\nConnection: close\r\n\r\n",
-                   _path, _host, (unsigned)_port, (unsigned)len);
-  bool sent = _net.write((const uint8_t *)_rx, n) == (size_t)n && _net.write((const uint8_t *)_tx + 16, len) == len;
-  _rx[0] = 0;
-  long length;
-  bool chunked;
-  int status = sent ? head(length, chunked) : 0;
-  if (!status) { _net.stop(); _problem = "no answer"; return 0; }
-  if (chunked) {
-    while (readLine(line, sizeof line, 10000)) {
-      size_t size = strtoul(line, nullptr, 16);
-      if (!size || !readInto(size) || !readLine(line, sizeof line, 10000)) break;
-    }
-  } else if (length >= 0) readInto((size_t)length);
-  else while (readInto(1)) {} // no length given: until the hub closes
-  _net.stop();
-  _rx[_skipping ? 0 : _have] = 0;
-  if (_skipping) _problem = "the answer was larger than HUBSHIP_BUFFER";
-  return status;
-}
-
-int HubShipDevice::head(long &length, bool &chunked) { // the first lines of an answer: 0 if there are none
-  char line[160];
-  length = -1;
-  chunked = false;
-  if (!readLine(line, sizeof line, 10000) || strncmp(line, "HTTP/1.", 7)) return 0;
-  int status = atoi(line + 9);
-  while (readLine(line, sizeof line, 10000) && line[0]) {
-    if (!strncasecmp(line, "content-length:", 15)) length = strtol(line + 15, nullptr, 10);
-    if (!strncasecmp(line, "transfer-encoding:", 18) && strstr(line + 18, "chunked")) chunked = true;
-  }
-  return status;
-}
-
-// A file, for one that visits: a GET of the address and the name of the file, from where it was. True: all of it is here.
-bool HubShipDevice::fetch(uint8_t i) {
-  auto &f = _file[i];
-  for (uint8_t tries = 0; f.open && tries < 3; tries++) {
-    if (!_net.connect(_host, _port)) { _problem = "no connection (network, name, or certificate)"; return false; }
-    int n = snprintf(_rx, sizeof _rx, "GET %s/%s HTTP/1.1\r\nHost: %s:%u\r\nUser-Agent: " HUBSHIP_NAME "\r\nRange: bytes=%lu-\r\nConnection: close\r\n\r\n",
-                     _path, f.id, _host, (unsigned)_port, (unsigned long)f.at);
-    long left;
-    bool chunked;
-    int status = _net.write((const uint8_t *)_rx, n) == (size_t)n ? head(left, chunked) : 0;
-    if (status == 404) { f.open = false; _problem = "the file is gone"; }
-    else if ((status == 206 || (status == 200 && !f.at)) && left > 0) {
-      uint32_t of = f.at + left;
-      while (f.open && left > 0) {
-        size_t size = left < HUBSHIP_BUFFER ? left : HUBSHIP_BUFFER;
-        if (!readBytes((uint8_t *)_rx, size, 10000)) break;
-        left -= size;
-        hand(i, (const uint8_t *)_rx, size, of);
-      }
-      if (!left) { _net.stop(); return true; }
-    }
-    _net.stop();
-  }
-  return false;
-}
-
-bool HubShipDevice::visit() {
-  if (_stays || !_host[0]) { _problem = "visit() is for an https:// address"; return false; }
-  _problem = "";
-  measure();
-  for (uint8_t round = 0; round < 20 + 2 * _sides; round++) { // more than once only to answer a Command, or when one message does not hold all
-    int status = post(compose());
-    if (status == 200 && _skipping && fewer()) continue;
-    if (status == 200) {
-      bool more = take(_rx);
-      for (uint8_t i = 0; i < _files; i++) if (_file[i].open && fetch(i)) more = true;
-      _away = _s->every;
-      if (!more) return true;
+  for (JsonObjectConst c : m["commands"].as<JsonArrayConst>()) {
+    const uint32_t id = c["id"];
+    bool here = false;
+    for (const auto &x : _inbox) here |= x.id == id;
+    const int i = seen.find(id);
+    if (here || (i >= 0 && seen.list[i].how == RUNNING)) continue;
+    if (i >= 0) { // done before: only say so
+      for (const auto &d : _done) here |= d.id == id;
+      if (!here) _done.push_back({id, seen.list[i].how == WORKED});
       continue;
     }
-    _away = _s->every;
-    again();
-    if (status == 503) { // the day's allowance is used up: the hub says how long to stay away
-      double told = HubShipJson::number(_rx, "retry", 3600);
-      _away = told > _s->every ? (uint32_t)told : _s->every;
-      _problem = "today's allowance is used up";
-    } else if (status) {
-      double told = HubShipJson::number(_rx, "retry", 0); // the hub's own refusals say how long to stay away
-      const char *why = told > 0 ? nullptr : before(status);
-      if (told > _away) _away = (uint32_t)told;
-      if (why && _away < 3600) _away = 3600; // it was Cloudflare that answered, not the hub: an hour, not a minute
-      _problem = why ? why : status == 404 ? "refused: is the key right?" : "refused";
-    }
-    return round > 0;
+    Coming x{id, c["name"] | "", "", when(c["expires"])};
+    serializeJson(c["args"], x.args);
+    _inbox.push_back(std::move(x));
   }
-  return true;
+  if (m["program"].is<JsonObjectConst>()) {
+    const std::string version = m["program"]["version"] | "", url = m["program"]["url"] | "";
+    if (!_badVersion.empty() && version != _badVersion) { // something else is asked for by now: the one that did not work may be tried again later
+      _badVersion.clear();
+      Preferences kept;
+      if (kept.begin("hubship")) { kept.remove("bad"); kept.end(); }
+    }
+    const bool wanted = !version.empty() && !url.compare(0, 4, "http") && version != _program && version != _badVersion && !_trial && !_restart;
+    if (!wanted) { _newVersion.clear(); _newUrl.clear(); }
+    else if (version != _newVersion || url != _newUrl) { _newVersion = version; _newUrl = url; _newNext = 0; _newTries = 0; }
+  }
 }
 
-bool HubShipDevice::join(const char *to, const char *chip, char *key, size_t size) {
-  char q[64];
-  if (!address(to) || !HubShipJson::quote(chip, q, sizeof q)) return false;
-  int n = snprintf(_tx + 16, HUBSHIP_BUFFER, "{\"chip\":%s}", q), status = post((size_t)n);
-  if (status == 200 && HubShipJson::text(_rx, "key", key, size)) return true;
-  _problem = status == 200 ? "a person has to say yes first" : status == 404 ? "refused: is the key right, and still open?" : status ? "refused" : _problem;
-  return false;
+// ---- a new program ----
+// "now": the program that runs, if it came from HubShip. "new": one that was started and has not proved itself yet.
+// Both are a mark of the program itself and its version. "bad": a version that did not work.
+void HubShip::startProgram() {
+  const std::string me = mark(*esp_app_get_description());
+  _trial = onTrial();
+  Preferences kept;
+  if (!kept.begin("hubship")) return;
+  const std::string is = kept.getString("now", "").c_str(), fresh = kept.getString("new", "").c_str();
+  if (!is.compare(0, 32, me) && is.size() > 32) _program = is.substr(32);
+  if (!fresh.compare(0, 32, me) && fresh.size() > 32) _program = fresh.substr(32);
+  else if (fresh.size() > 32) { // it was started, and this is not it: the board has gone back
+    kept.putString("bad", fresh.substr(32).c_str());
+    kept.remove("new");
+    say("program %s did not work: back to the one before", fresh.c_str() + 32);
+  }
+  _badVersion = kept.getString("bad", "").c_str();
+  kept.end();
+}
+void HubShip::keepProgram() { // HubShip has answered: this program is good
+  if (_trial) {
+    _trial = false;
+    if (trialTimer) esp_timer_stop(trialTimer);
+    esp_ota_mark_app_valid_cancel_rollback();
+    say("program %s stays", _program.c_str());
+  }
+  Preferences kept;
+  if (!kept.begin("hubship")) return;
+  const String fresh = kept.getString("new", "");
+  if (fresh.length()) { kept.putString("now", fresh); kept.remove("new"); }
+  kept.end();
+}
+
+void HubShip::fetchProgram() {
+  if (_newUrl.empty() || _restart || now() < _newNext) return;
+  say("fetching program %s", _newVersion.c_str());
+  if (install()) {
+    esp_app_desc_t app;
+    Preferences kept;
+    esp_ota_get_partition_description(esp_ota_get_boot_partition(), &app);
+    if (kept.begin("hubship")) { kept.putString("new", (mark(app) + _newVersion).c_str()); kept.end(); }
+    LOCK;
+    _newUrl.clear();
+    _restart = true; // from loop(): your program is not cut off in the middle of something
+  } else {
+    _newTries++;
+    _newNext = now() + 60000LL * (1 << std::min<uint32_t>(_newTries - 1, 6)) / _hurry;
+  }
+}
+bool HubShip::install() {
+  std::string url;
+  { LOCK; url = _newUrl; }
+  HTTPClient http;
+  http.setReuse(false);
+  http.setUserAgent(HUBSHIP_NAME);
+  http.setConnectTimeout(PATIENCE);
+  http.setTimeout(PATIENCE);
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  if (!http.begin(clientFor(url), url.c_str())) return false;
+  const int status = http.GET(), size = http.getSize();
+  bool ok = false;
+  if (status != 200) say("the program could not be fetched (%d)", status);
+  else if (!Update.begin(size > 0 ? size : UPDATE_SIZE_UNKNOWN)) say("the program does not fit: %s", Update.errorString());
+  else {
+    struct : Stream { // from the network into the second place for a program
+      size_t write(uint8_t b) override { return Update.write(&b, 1); }
+      size_t write(const uint8_t *data, size_t n) override { return Update.write((uint8_t *)data, n); }
+      int available() override { return 0; }
+      int read() override { return -1; }
+      int peek() override { return -1; }
+    } flash;
+    const int got = http.writeToStream(&flash);
+    if (got <= 0 || (size > 0 && got != size)) { Update.abort(); say("the program did not arrive whole"); }
+    else if (!(ok = Update.end(true))) say("this is no program for this board: %s", Update.errorString()); // whole, and made for this chip
+  }
+  http.end();
+  return ok;
 }
