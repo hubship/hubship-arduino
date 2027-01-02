@@ -38,12 +38,13 @@ def begin(dut, stand, id, hurry=10):
     insist(dut, f"begin {stand.connect} {id} {hurry}", "AS NEW")
     dut.expect_exact("PROGRAM one good", timeout=30)
     dut.expect_exact("LOG the line is open", timeout=30)
+    assert until(lambda: stand.device(id).get("said")), "what can be moved is told first"
 
 
 # One test: the sketch is written to the board once, and all of it uses that.
 def test_device(dut, stand, liar):
     only = os.environ.get("ONLY", "").split()  # ONLY="refused away": just these parts
-    for part in (both_ways, refused, away, answer_lost, commands_once, kept, sleeping, silent, certificate, program, real, handed):
+    for part in (both_ways, moved, refused, away, answer_lost, commands_once, kept, sleeping, silent, certificate, program, real, handed):
         if only and part.__name__ not in only:
             continue
         began = time.time()
@@ -78,6 +79,23 @@ def both_ways(dut, stand):
     say(dut, "fill many 300", "FILLED")
     say(dut, "sync", "SYNC 1")
     assert stand.temps("many") == list(range(300))
+
+
+def moved(dut, stand):
+    begin(dut, stand, "moved")
+    buttons = {"beep": {}, "no": {}, "restart": {}}
+    assert stand.device("moved")["controls"] == {"settings": {}, "commands": buttons}
+    light, turn = {"light": {"type": "switch"}}, {"args": {"to": {"min": 0, "max": 180}}}
+    say(dut, "controls " + json.dumps({"settings": light, "commands": {"restart": None, "turn": turn}}), "CONTROLS")
+    assert until(lambda: stand.device("moved")["said"] == 2)
+    assert stand.device("moved")["controls"] == {"settings": light, "commands": {"beep": {}, "no": {}, "restart": None, "turn": turn}}
+    for _ in range(2):  # without that line it is another: told once, and then kept over the restart
+        say(dut, "restart")
+        dut.expect_exact("LOG the line is open", timeout=30)
+        say(dut, "sync", "SYNC 1")
+        assert stand.device("moved")["said"] == 3 and stand.device("moved")["controls"]["commands"] == buttons
+    stand.tell(revoke="moved")
+    assert until(lambda: stand.device("moved")["said"] == 4) and stand.device("moved")["urls"] == 2, "and anew on a new URL"
 
 
 def refused(dut, stand):

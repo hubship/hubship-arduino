@@ -1,5 +1,5 @@
-// A light that is moved from the screen and with the button on the board. On the page of the device, make the setting
-// "light" ("on" or "off"), or send the Command "blink".
+// A light that is moved from the screen and with the button on the board. The page of the device shows a switch for the
+// light and a button that makes it blink.
 #include <WiFi.h>
 #include <HubShip.h>
 
@@ -44,6 +44,9 @@ void setup() {
     for (int i = 0; i < 6; i++) { showLight(i % 2 ? light : !light); delay(150); }
     return true;
   });
+  JsonDocument what; // the screen shows a switch for it. A Command is a button there by itself
+  what["settings"]["light"]["type"] = "switch";
+  hub.controls(what);
   hub.begin(CONNECT_URL); // first write what receives, then begin
 }
 

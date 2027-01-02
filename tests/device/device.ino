@@ -2,7 +2,7 @@
 //   begin <url> <id> <hurry>   as new: this connection from now on, also after a restart
 //   send <channel> <n>         a record {"temp": n}
 //   fill <channel> <n>         n records
-//   change <name> <text>, report <json>, sync, sleep <seconds>, restart, slowest, forget
+//   change <name> <text>, report <json>, controls <json>, sync, sleep <seconds>, restart, slowest, forget
 // Without a connection it says ADDRESS? every second. The test makes "another program" out of this one by changing the
 // two words below in the finished file: which program it is, and its manner (good; crash: stops at once; mute: runs,
 // but never connects).
@@ -75,6 +75,7 @@ static void obey(char *text) {
   if (!strcmp(text, "fill") && b) { for (int i = 0; i < atoi(b); i++) record(a, i); Serial.printf("FILLED held=%u dropped=%lu free=%lu\n", hub.held(), (unsigned long)hub.dropped(), (unsigned long)ESP.getFreeHeap()); }
   if (!strcmp(text, "change") && b) { hub.change(a, (const char *)b); Serial.println("CHANGED"); }
   if (!strcmp(text, "report") && a) { if (b) b[-1] = ' '; JsonDocument d; deserializeJson(d, a); hub.report(d); Serial.println("REPORTED"); }
+  if (!strcmp(text, "controls") && a) { if (b) b[-1] = ' '; JsonDocument d; deserializeJson(d, a); hub.controls(d); Serial.println("CONTROLS"); }
   if (!strcmp(text, "sync")) syncNow();
   if (!strcmp(text, "slowest")) { Serial.printf("SLOWEST %lu us, free=%lu least=%lu stack=%u\n", (unsigned long)slowest, (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMinFreeHeap(), (unsigned)uxTaskGetStackHighWaterMark(xTaskGetHandle("hubship"))); slowest = 0; }
   if (!strcmp(text, "sleep") && a) { Serial.println("SLEEP"); Serial.flush(); esp_deep_sleep(atoi(a) * 1000000ULL); }

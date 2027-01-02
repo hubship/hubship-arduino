@@ -30,6 +30,7 @@ Examples: [sending a value](examples/Basic/Basic.ino), [a light moved from the s
 - Connects, receives a URL of its own, and keeps it over a power cut and a deep sleep. When refused, it connects again and sends what was refused once more.
 - While there is no connection, holds records in memory, each with the time at which it was measured. When memory is full, the oldest go (`hub.dropped()` says how many).
 - Tries again after longer and longer pauses.
+- Tells HubShip which Commands the sketch receives. Say with `hub.controls(…)` which settings can be moved, and the screen shows switches and sliders.
 - Hands over the settings always as a whole, and carries out a Command once, even if it arrives twice or restarts the board.
 - Checks the certificate of the other side, with the root certificates of the ESP32 core.
 - Takes a new program from HubShip. If it does not reach HubShip within 5 minutes, or crashes before that, the board goes back to the program before.

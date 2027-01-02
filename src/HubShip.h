@@ -17,6 +17,7 @@
 //   hub.send("climate", record);      // held in memory, with its time, until HubShip has it
 //   hub.change("light", "off");       // it was changed on the board: only what changed
 //   hub.report(state);                // this is how it is now: all of it
+//   hub.controls(what);               // what can be moved, for the console: {"settings":{"light":{"type":"switch"}}}
 //   hub.sync();                       // instead of loop(), for a board that sleeps: true once all is sent and received
 //
 // The talking is done by a task of its own, so a slow network never holds up your program. What receives is called
@@ -48,7 +49,7 @@ public:
   HubShip &operator=(const HubShip &) = delete;
 
   void onSettings(Settings fn) { _onSettings = fn; }
-  void onCommand(const char *name, Command fn) { _handlers.push_back({name, fn}); }
+  void onCommand(const char *name, Command fn) { _handlers.push_back({name, fn}); describe(); }
   void onLog(Log fn) { _onLog = fn; } // what happens, in words. The URLs are never in them
 
   // Shown on the page of the device. Before begin(). A program that came from HubShip keeps the version it has there.
@@ -68,6 +69,9 @@ public:
     changed();
   }
   void report(const JsonDocument &state);
+  // What can be moved, and how: the console shows it as switches, sliders and buttons. Every Command that is received here
+  // (onCommand) is a button by itself; named here as well, it gets values to fill in, or none at all with null.
+  void controls(const JsonDocument &what);
 
   bool connected() const { return _ready; } // the line is open, and HubShip has answered on it
   size_t held() const { return _records.size(); } // records HubShip does not have yet
@@ -95,8 +99,11 @@ private:
   std::vector<Ending> _done;
   JsonDocument _change;
   std::string _report, _reported, _sentChange;
+  JsonDocument _controls;
+  std::string _can; // what can be moved, as text. _canSum: its sum (0: nothing), _told: that of what HubShip was told (1: something, but not on this URL)
+  uint32_t _canSum = 0, _told = 0, _sentSum = 0;
   size_t _sentRecords = 0, _sentDone = 0;
-  bool _sentState = false, _flying = false;
+  bool _sentState = false, _sentCan = false, _flying = false;
   uint32_t _n = 0, _dropped = 0;
   int64_t _flyingAt = 0, _ahead = 0; // _ahead: the clock of HubShip, less ours
   bool _clock = false;
@@ -122,6 +129,7 @@ private:
   void say(const char *format, ...) __attribute__((format(printf, 2, 3)));
   void poke() { if (_task) xTaskNotifyGive(_task); }
   void changed();
+  void describe();
   void over(JsonDocument &settings);
   bool room();
   bool idle();

@@ -143,6 +143,7 @@ void HubShip::begin(const char *url, const char *id) {
   if (kept.begin("hubship", true)) {
     // Another connection, model or version than last time: connect anew, so that HubShip hears of it.
     if (kept.getString("for", "") == (std::to_string(whose) + _model + "\n" + _version).c_str()) _own = kept.getString("url", "").c_str();
+    _told = kept.getUInt("told", 0);
     kept.end();
   }
   _tls.useBuiltinCACertBundle(); // the certificate of the other side is checked
@@ -205,7 +206,30 @@ void HubShip::report(const JsonDocument &state) {
   poke();
 }
 
-bool HubShip::pending() { return !_done.empty() || _change.size() || (!_report.empty() && _report != _reported) || !_records.empty(); }
+void HubShip::controls(const JsonDocument &what) {
+  {
+    LOCK;
+    _controls.set(what);
+  }
+  describe();
+}
+void HubShip::describe() {
+  LOCK;
+  JsonDocument all;
+  const JsonObject settings = all["settings"].to<JsonObject>(), commands = all["commands"].to<JsonObject>();
+  for (JsonPairConst kv : _controls["settings"].as<JsonObjectConst>()) settings[kv.key()] = kv.value();
+  for (const auto &h : _handlers) commands[h.name].to<JsonObject>();
+  for (JsonPairConst kv : _controls["commands"].as<JsonObjectConst>()) commands[kv.key()] = kv.value();
+  _can.clear();
+  _canSum = 0;
+  if (settings.size() || commands.size()) {
+    serializeJson(all, _can);
+    _canSum = std::max<uint32_t>(esp_rom_crc32_le(0, (const uint8_t *)_can.data(), _can.size()), 2);
+  }
+  poke();
+}
+
+bool HubShip::pending() { return _canSum != _told || !_done.empty() || _change.size() || (!_report.empty() && _report != _reported) || !_records.empty(); }
 bool HubShip::idle() {
   LOCK;
   return _ready && !_flying && !_working && !_fresh && _inbox.empty() && !pending() && !fetching();
@@ -370,6 +394,7 @@ HubShip::Trouble HubShip::connect() {
   if (kept.begin("hubship")) {
     kept.putString("for", (std::to_string(seen.whose) + _model + "\n" + _version).c_str());
     kept.putString("url", url);
+    if (_told) kept.putUInt("told", _told = 1); // on a new URL it is said anew
     kept.end();
   }
   say("connected, and received a URL of its own");
@@ -515,6 +540,7 @@ std::string HubShip::compose() {
   _sentDone = _done.size();
   _sentChange.clear();
   _sentState = !_report.empty() && _report != _reported;
+  _sentCan = _canSum != _told;
   _sentRecords = 0;
   if (_sentDone) {
     out += ",\"done\":[";
@@ -529,7 +555,11 @@ std::string HubShip::compose() {
     _reported = _report; // taken back if the line drops: a new line begins with nothing reported
     out += ",\"state\":" + _report;
   }
-  if (!_sentDone && _sentChange.empty() && !_sentState) {
+  if (_sentCan) {
+    _sentSum = _canSum;
+    out += ",\"controls\":" + (_can.empty() ? "{}" : _can);
+  }
+  if (!_sentDone && _sentChange.empty() && !_sentState && !_sentCan) {
     const std::string channel = _records.front().channel;
     int64_t *last = nullptr;
     for (auto &s : _stamped) if (s.first == channel) last = &s.second;
@@ -560,6 +590,11 @@ bool HubShip::answered(JsonObjectConst m) { // false: it is held, and goes out o
     JsonDocument sent;
     deserializeJson(sent, _sentChange);
     for (JsonPairConst kv : sent.as<JsonObjectConst>()) if (_change[kv.key()] == kv.value()) _change.remove(kv.key());
+  }
+  if (_sentCan) {
+    _told = _sentSum;
+    Preferences kept; // written only when it is another than before
+    if (kept.begin("hubship")) { kept.putUInt("told", _told); kept.end(); }
   }
   if (_sentRecords) {
     const std::string channel = _records.front().channel;
