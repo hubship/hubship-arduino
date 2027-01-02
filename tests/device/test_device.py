@@ -197,7 +197,7 @@ def certificate(dut, liar):
     assert not liar.seen()["requests"], "not a word was said"
     # Somebody everybody vouches for. It is not HubShip, but it gets to answer.
     insist(dut, "begin https://hubship.github.io/nothing-here board 1", "AS NEW")
-    dut.expect(r"HubShip answered 405|refused \(404\)", timeout=60)
+    dut.expect(r"the connection URL was refused \(40[45]\)", timeout=60)
 
 
 def real(dut, stand):

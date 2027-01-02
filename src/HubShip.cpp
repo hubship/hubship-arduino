@@ -345,8 +345,8 @@ HubShip::Trouble HubShip::ask(const std::string &url, const std::string *body, J
     say(status == 429 ? "what is free for today is used up (Cloudflare 1027)" : "Cloudflare did not let this board in (1010)");
     return AN_HOUR;
   }
-  if (status == 404) {
-    say(body ? "the connection URL was refused (404)" : "the own URL was refused (404)");
+  if (status == 404 || status == 405) { // 405: not even the beginning of the URL is known
+    say("the %s URL was refused (%d)", body ? "connection" : "own", status);
     return REFUSED;
   }
   say("HubShip answered %d", status);
